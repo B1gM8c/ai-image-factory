@@ -81,9 +81,12 @@ pub(super) fn pricing_operation_for_route(
         (GROK_PROVIDER_ID, "images.edits", GROK_IMAGE_EDIT_COMMAND_SCHEMA, "image") => {
             Some(EDIT_OPERATION)
         }
-        (DREAMINA_PROVIDER_ID, "videos.generations", DREAMINA_SUBMIT_COMMAND_SCHEMA, "video") => {
-            Some(VIDEO_GENERATION_OPERATION)
-        }
+        (
+            DREAMINA_PROVIDER_ID | CANVAS_PROVIDER_ID,
+            "videos.generations",
+            DREAMINA_SUBMIT_COMMAND_SCHEMA,
+            "video",
+        ) => Some(VIDEO_GENERATION_OPERATION),
         (GROK_PROVIDER_ID, "videos.generations", GROK_VIDEO_GENERATION_COMMAND_SCHEMA, "video") => {
             Some(VIDEO_GENERATION_OPERATION)
         }
@@ -127,7 +130,24 @@ pub(super) fn pricing_dimension_keys_for_route(
                 "workflow",
             ])
         }
-        (DREAMINA_PROVIDER_ID, "videos.generations", DREAMINA_SUBMIT_COMMAND_SCHEMA, "video") => {
+        (
+            DREAMINA_PROVIDER_ID | CANVAS_PROVIDER_ID,
+            "videos.generations",
+            DREAMINA_SUBMIT_COMMAND_SCHEMA,
+            "video",
+        ) => {
+            if provider_id == CANVAS_PROVIDER_ID {
+                return Some(&[
+                    "duration",
+                    "input_video_duration_ms",
+                    "input_audio_count",
+                    "input_image_count",
+                    "input_video_count",
+                    "ratio",
+                    "resolution",
+                    "workflow",
+                ]);
+            }
             Some(&[
                 "duration",
                 "duration_ms",
@@ -497,7 +517,7 @@ fn quote_quantities(
             ("video_requested_second", "second", "request_derived") => (
                 "video_requested_second",
                 "second",
-                video_duration_seconds(dimensions, provider_id == Some(DREAMINA_PROVIDER_ID))?,
+                video_duration_seconds(dimensions, provider_id)?,
                 "request_derived",
                 "exact",
             ),
@@ -505,7 +525,7 @@ fn quote_quantities(
             ("video_output_second", "second", "request_derived") => (
                 "video_output_second",
                 "second",
-                video_duration_seconds(dimensions, provider_id == Some(DREAMINA_PROVIDER_ID))?,
+                video_duration_seconds(dimensions, provider_id)?,
                 "request_derived",
                 "exact",
             ),
@@ -540,16 +560,45 @@ fn quote_quantities(
         .collect())
 }
 
-fn video_duration_seconds(
+pub(super) fn video_duration_seconds(
     dimensions: &serde_json::Value,
-    dreamina: bool,
+    provider: Option<&str>,
 ) -> Result<u64, AdmissionError> {
-    dimensions
+    let dreamina = matches!(provider, Some(DREAMINA_PROVIDER_ID | CANVAS_PROVIDER_ID));
+    let seconds = dimensions
         .get("duration")
         .and_then(serde_json::Value::as_str)
         .and_then(|duration| duration.parse::<u64>().ok())
         .filter(|duration| (4..=if dreamina { 30 } else { 15 }).contains(duration))
-        .ok_or(AdmissionError::PricingUnavailable)
+        .ok_or(AdmissionError::PricingUnavailable)?;
+    match dimensions.get("input_video_duration_ms") {
+        None if provider != Some(CANVAS_PROVIDER_ID)
+            || matches!(
+                dimensions
+                    .get("input_video_count")
+                    .and_then(serde_json::Value::as_str),
+                None | Some("0")
+            ) =>
+        {
+            Ok(seconds)
+        }
+        Some(ms)
+            if provider == Some(CANVAS_PROVIDER_ID)
+                && dimensions["workflow"] == "multimodal2video" =>
+        {
+            let count = dimensions["input_video_count"]
+                .as_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|count| (1..=10).contains(count))
+                .ok_or(AdmissionError::PricingUnavailable)?;
+            ms.as_str()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|ms| (2000 * count..=30000).contains(ms))
+                .map(|ms| seconds + ms.div_ceil(1000))
+                .ok_or(AdmissionError::PricingUnavailable)
+        }
+        _ => Err(AdmissionError::PricingUnavailable),
+    }
 }
 
 fn video_duration_milliseconds(dimensions: &serde_json::Value) -> Result<u64, AdmissionError> {
@@ -1212,8 +1261,13 @@ fn command_pricing_facts(
                 parse_submit_command(&bytes).map_err(|_| AdmissionError::InvalidCommand)?;
             let facts = dreamina_pricing_facts(&command, session_api_profile)?;
             let image = facts.media_kind == "image";
+            let provider = if crate::dreamina_canvas::is_canvas_video(&facts.provider_model_id) {
+                CANVAS_PROVIDER_ID
+            } else {
+                DREAMINA_PROVIDER_ID
+            };
             (
-                DREAMINA_PROVIDER_ID.to_string(),
+                provider.to_string(),
                 facts.provider_model_id,
                 session_api_profile.to_string(),
                 if image {
@@ -1249,6 +1303,7 @@ fn command_pricing_facts(
     }
     let command_execution_model_id = match provider_id.as_str() {
         CODEX_PROVIDER_ID => Some(provider_model_id.clone()),
+        CANVAS_PROVIDER_ID if media_kind == "video" => Some(provider_model_id.clone()),
         CANVAS_PROVIDER_ID => Some(CANVAS_IMAGE_MODEL.to_owned()),
         _ => None,
     };

@@ -515,14 +515,14 @@ impl<S: ArtifactSink> ArtifactSink for SingleImageSink<'_, S> {
     }
 }
 
-struct ArtifactSinkBridge<'a, S> {
+pub(crate) struct ArtifactSinkBridge<'a, S> {
     sink: &'a mut S,
     prefix: [u8; MEDIA_PREFIX_BYTES],
     prefix_len: usize,
 }
 
 impl<'a, S> ArtifactSinkBridge<'a, S> {
-    fn new(sink: &'a mut S) -> Self {
+    pub(crate) fn new(sink: &'a mut S) -> Self {
         Self {
             sink,
             prefix: [0_u8; MEDIA_PREFIX_BYTES],

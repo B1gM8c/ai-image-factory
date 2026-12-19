@@ -298,10 +298,10 @@ impl ExecutionSettlementStore for PostgresExecutionSettlementStore {
             JOIN work_items w ON w.job_id = j.job_id
             LEFT JOIN job_payloads payload
               ON payload.job_id = j.job_id AND payload.command_schema = $3
-             AND j.provider_id = 'dreamina-cli'
+             AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
             LEFT JOIN job_outputs progress_output
               ON progress_output.job_id = j.job_id AND progress_output.output_index = 0
-             AND j.provider_id = 'dreamina-cli'
+             AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
             LEFT JOIN provider_submissions progress_submission
               ON progress_submission.output_id = progress_output.output_id
              AND progress_submission.job_id = j.job_id
@@ -449,10 +449,10 @@ impl ExecutionSettlementStore for PostgresExecutionSettlementStore {
                   ON attribution.job_id = j.job_id
                 LEFT JOIN job_payloads payload
                   ON payload.job_id = j.job_id AND payload.command_schema = $5
-                 AND j.provider_id = 'dreamina-cli'
+                 AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
                 LEFT JOIN job_outputs progress_output
                   ON progress_output.job_id = j.job_id AND progress_output.output_index = 0
-                 AND j.provider_id = 'dreamina-cli'
+                 AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
                 LEFT JOIN provider_submissions progress_submission
                   ON progress_submission.output_id = progress_output.output_id
                  AND progress_submission.job_id = j.job_id
@@ -724,10 +724,10 @@ impl ExecutionSettlementStore for PostgresExecutionSettlementStore {
                 LEFT JOIN job_payloads payload
                   ON payload.job_id = j.job_id
                  AND payload.command_schema = $5
-                 AND j.provider_id = 'dreamina-cli'
+                 AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
                 LEFT JOIN job_outputs progress_output
                   ON progress_output.job_id = j.job_id AND progress_output.output_index = 0
-                 AND j.provider_id = 'dreamina-cli'
+                 AND j.provider_id IN ('dreamina-cli', 'dreamina-canvas')
                 LEFT JOIN provider_submissions progress_submission
                   ON progress_submission.output_id = progress_output.output_id
                  AND progress_submission.job_id = j.job_id
@@ -1191,6 +1191,7 @@ fn requested_video_duration_ms(
     let bytes = serde_json::to_vec(command).map_err(|_| ImageGatewayError::artifact_integrity())?;
     let request =
         parse_submit_command(&bytes).map_err(|_| ImageGatewayError::artifact_integrity())?;
+    let reference_seconds = request.canvas_input_video_ms().div_ceil(1000);
     let duration_ms = match request {
         DreaminaSubmitRequestV1::TextToVideo(request) => {
             u32::from(request.duration_seconds()) * 1_000
@@ -1211,7 +1212,9 @@ fn requested_video_duration_ms(
             .sum(),
         _ => return Err(ImageGatewayError::artifact_integrity()),
     };
-    if !(1..=152_000).contains(&duration_ms) || duration_ms.div_ceil(1_000) != quota_seconds {
+    if !(1..=152_000).contains(&duration_ms)
+        || duration_ms.div_ceil(1_000) + reference_seconds != quota_seconds
+    {
         return Err(ImageGatewayError::artifact_integrity());
     }
     Ok(duration_ms)

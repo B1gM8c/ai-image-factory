@@ -28,6 +28,30 @@ pub enum DreaminaSubmitRequestV1 {
 }
 
 impl DreaminaSubmitRequestV1 {
+    pub fn video_model(&self) -> Option<crate::VideoModelVersion> {
+        match self {
+            Self::TextToVideo(r) => Some(r.model()),
+            Self::ImageToVideo(r) => Some(r.options().model()),
+            Self::FramesToVideo(r) => Some(r.options().model()),
+            Self::MultimodalToVideo(r) => Some(r.model()),
+            _ => None,
+        }
+    }
+
+    /// Frozen MP4 measurements only. Reference audio and images never add seconds.
+    pub fn canvas_input_video_ms(&self) -> u32 {
+        match self {
+            Self::MultimodalToVideo(r) if r.model().canvas_model().is_some() => {
+                // The constructor limits the sum to 30,000 ms.
+                r.videos()
+                    .iter()
+                    .map(|video| video.duration_ms() as u32)
+                    .sum()
+            }
+            _ => 0,
+        }
+    }
+
     pub fn output_count(&self) -> u8 {
         match self {
             Self::TextToImage(request) => request.generate_num(),
@@ -45,6 +69,13 @@ impl DreaminaSubmitRequestV1 {
     }
 
     pub(crate) fn argv(&self) -> Result<Vec<OsString>, DreaminaCliPolicyError> {
+        if self
+            .video_model()
+            .and_then(|model| model.canvas_model())
+            .is_some()
+        {
+            return Err(DreaminaCliPolicyError::CanvasModelRequiresCanvas);
+        }
         if self.output_count() != 1 {
             return Err(DreaminaCliPolicyError::BatchSubmissionUnsupported);
         }
@@ -387,6 +418,8 @@ impl ReceiptCliPolicy for DreaminaCliQueryPolicyV1 {
 
 #[derive(Debug, Error)]
 pub enum DreaminaCliPolicyError {
+    #[error("this video model requires the Canvas transport")]
+    CanvasModelRequiresCanvas,
     #[error(transparent)]
     Command(#[from] CommandSpecError),
     #[error("Dreamina account home and execution workspace must not overlap")]

@@ -492,7 +492,11 @@ fn console_video_controls(
         (DREAMINA_VIDEOS_API_PROFILE | ARK_CONTENT_GENERATION_API_PROFILE, "seedance2.5") => {
             &["480p", "720p", "1080p"][..]
         }
-        (DREAMINA_VIDEOS_API_PROFILE, "seedance2.0_vip") => &["720p", "1080p", "4k"][..],
+        (DREAMINA_VIDEOS_API_PROFILE, "seedance2.5flash") => &["480p", "720p"][..],
+        (DREAMINA_VIDEOS_API_PROFILE, "seedance2.6flash") => &["720p", "1080p"][..],
+        (DREAMINA_VIDEOS_API_PROFILE, "seedance2.0_vip" | "seedance2.6") => {
+            &["720p", "1080p", "4k"][..]
+        }
         (
             DREAMINA_VIDEOS_API_PROFILE,
             "seedance2.0" | "seedance2.0fast" | "seedance2.0fast_vip" | "seedance2.0mini",
@@ -511,7 +515,9 @@ fn console_video_controls(
         }),
         duration: ConsoleNumericChoiceControl {
             default: 5,
-            options: if provider_model_id == "seedance2.5" {
+            options: if provider_model_id == "seedance2.5"
+                || crate::dreamina_canvas::is_canvas_video(provider_model_id)
+            {
                 SEEDANCE_25_DURATIONS
             } else {
                 DREAMINA_DURATIONS

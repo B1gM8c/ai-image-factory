@@ -1,6 +1,12 @@
 use super::*;
 use gpt_image_2_gateway::admission::{AdmissionClaim, ClaimAdmission, idempotency_key_digest};
 
+use gpt_image_2_gateway::{
+    dreamina_canvas::CANVAS_PROVIDER_ID,
+    executor::provision_dreamina_canvas_video_execution_profile,
+    provider_management::{PostgresProviderManagementService, ProviderManagementService},
+};
+
 const PROFILE: &str = "dreamina-cli-videos-v1";
 const LOOKUP: &str = "/v1/dreamina/videos/by-idempotency-key";
 const KEY: &str = "original-lost-video-response";
@@ -12,29 +18,43 @@ async fn video_lookup_recovers_lost_admission_response_without_resubmitting_or_c
     let Some(database) = TestDatabase::new().await? else {
         return Ok(());
     };
-    let result = Box::pin(run_lookup(&database.pool)).await;
+    let result = Box::pin(run_lookup(&database.pool, false)).await;
     combine(result, database.cleanup().await)
 }
 
-async fn run_lookup(pool: &PgPool) -> TestResult {
+#[tokio::test]
+async fn canvas_video_admits_exact_route_and_recovers_id_without_an_executor() -> TestResult {
+    let _guard = postgres_video_test_lock().lock().await;
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let result = Box::pin(run_lookup(&database.pool, true)).await;
+    combine(result, database.cleanup().await)
+}
+
+async fn run_lookup(pool: &PgPool, canvas: bool) -> TestResult {
     let root = TempDir::new().map_err(debug_error)?;
     let home = root.path().join("home");
     fs::create_dir(&home).map_err(debug_error)?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).map_err(debug_error)?;
-    let profile = provision_dreamina_video_execution_profile(
-        pool,
-        &DreaminaExecutionProfileProvisioning {
-            profile_key: "lookup-fixture".into(),
-            credential_pool_key: "lookup-fixture".into(),
-            provider_account_key: "lookup-fixture".into(),
-            credential_ref: "private:lookup-fixture".into(),
-            credential_revision: 1,
-            credential_auth_sha256: "a".repeat(64),
-            max_concurrency: 1,
-        },
-    )
-    .await
-    .map_err(debug_error)?;
+    let provisioning = DreaminaExecutionProfileProvisioning {
+        profile_key: "lookup-fixture".into(),
+        credential_pool_key: "lookup-fixture".into(),
+        provider_account_key: "lookup-fixture".into(),
+        credential_ref: "private:lookup-fixture".into(),
+        credential_revision: 1,
+        credential_auth_sha256: "a".repeat(64),
+        max_concurrency: 1,
+    };
+    let profile = if canvas {
+        provision_dreamina_canvas_video_execution_profile(pool, &provisioning, &home)
+            .await
+            .map_err(debug_error)?
+    } else {
+        provision_dreamina_video_execution_profile(pool, &provisioning)
+            .await
+            .map_err(debug_error)?
+    };
     let provider = PostgresProviderTaskStore::new(pool.clone());
     for role in [ProviderRuntimeRole::Submit, ProviderRuntimeRole::Poll] {
         provider
@@ -49,6 +69,26 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
             )
             .await
             .map_err(debug_error)?;
+    }
+    // New project keys inherit the current platform routes when issued.
+    if canvas {
+        let management = PostgresProviderManagementService::new(
+            pool.clone(),
+            root.path().into(),
+            "/nonexistent/fixture".into(),
+        );
+        let route = management
+            .create_route(
+                serde_json::from_value(json!({
+                    "route_key":"canvas-video-lookup","display_name":"Canvas video fixture",
+                    "provider_id":CANVAS_PROVIDER_ID,"operation_id":"videos.generations",
+                    "members":[{"provider_account_id":profile.provider_account_id}]
+                }))
+                .map_err(debug_error)?,
+            )
+            .await
+            .map_err(debug_error)?;
+        platform_binding::publish_fixture_route(pool, &home, route.route_id).await?;
     }
     let keys = Arc::new(PostgresApiKeyStore::new(
         pool.clone(),
@@ -98,27 +138,36 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
         )
         .await
         .map_err(debug_error)?;
+    let (model_id, resolution) = if canvas {
+        ("seedance2.6", "4k")
+    } else {
+        ("seedance2.5", "480p")
+    };
     let model = FixtureModel {
         api_profile: PROFILE,
-        public_model: "seedance2.5",
-        provider_model: "seedance2.5",
-        execution_model: "seedance2.5",
+        public_model: model_id,
+        provider_model: model_id,
+        execution_model: model_id,
         media_kind: "video",
         workflow: None,
         rate_micros: 1000,
     };
-    seed_model_route(
-        pool,
-        &project.id,
-        &owner.id,
-        &owner.api_key.id,
-        profile.provider_account_id,
-        profile.execution_profile_id,
-        &home,
-        model,
-    )
-    .await?;
-    seed_model_economics(pool, &project.id, model).await?;
+    if canvas {
+        seed_provider_model_economics(pool, &project.id, CANVAS_PROVIDER_ID, model).await?;
+    } else {
+        seed_model_route(
+            pool,
+            &project.id,
+            &owner.id,
+            &owner.api_key.id,
+            profile.provider_account_id,
+            profile.execution_profile_id,
+            &home,
+            model,
+        )
+        .await?;
+        seed_model_economics(pool, &project.id, model).await?;
+    }
     let blobs = Arc::new(FilesystemArtifactBlobStore::new(root.path()).map_err(debug_error)?);
     let store = Arc::new(PostgresExecutionSettlementStore::new(
         pool.clone(),
@@ -132,7 +181,30 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
             provider_readiness_store: Arc::new(provider),
         }, None, None, None, None, Some(Arc::new(PostgresModelRoutingStore::new(pool.clone()))),
     ).map_err(debug_error)?;
-    let body = json!({"workflow":"text2video","model_version":"seedance2.5","prompt":"private prompt must not leave lookup","duration":5,"video_resolution":"480p","ratio":"16:9"});
+    if canvas {
+        let (code, models) = json_request(
+            app.clone(),
+            Method::GET,
+            "/v1/models",
+            &reader.api_key.value,
+            None,
+            None,
+        )
+        .await?;
+        require(
+            code == StatusCode::OK
+                && models["data"].as_array().is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry["id"] == model_id
+                            && entry["owned_by"] == CANVAS_PROVIDER_ID
+                            && entry["metadata"]["surfaces"][0]["provider_id"] == "dreamina-cli"
+                            && entry["metadata"]["surfaces"][0]["provider_model_id"] == model_id
+                    })
+                }),
+            format!("Canvas video catalog mismatch: {models}"),
+        )?;
+    }
+    let body = json!({"workflow":"text2video","model_version":model_id,"prompt":"private prompt must not leave lookup","duration":5,"video_resolution":resolution,"ratio":"16:9"});
     // The durable admission completes, but the caller drops the response body.
     let response = app
         .clone()
@@ -156,6 +228,23 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
         format!("real admission failed: {}", response.status()),
     )?;
     drop(response);
+    if canvas {
+        let pinned:(String,String,i32,i64,i64) = sqlx::query_as(
+            "SELECT job.provider_id,job.model,job.billable_units,account.held_micros,account.captured_micros
+              FROM jobs job JOIN billing_accounts account ON account.tenant_id=job.tenant_id"
+        ).fetch_one(pool).await.map_err(debug_error)?;
+        require(
+            pinned
+                == (
+                    CANVAS_PROVIDER_ID.to_owned(),
+                    model_id.to_owned(),
+                    5,
+                    model.rate_micros * 5,
+                    0,
+                ),
+            format!("Canvas provider, time or reservation mismatch: {pinned:?}"),
+        )?;
+    }
     let original: Uuid = sqlx::query_scalar("SELECT job_id FROM jobs")
         .fetch_one(pool)
         .await
@@ -181,7 +270,7 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
         )?;
         require(
             found["request"]
-                == json!({"workflow":"text2video","model_version":"seedance2.5","video_resolution":"480p","ratio":"16:9","duration_ms":5000,"output_count":1,"image_count":0,"video_count":0,"audio_count":0}),
+                == json!({"workflow":"text2video","model_version":model_id,"video_resolution":resolution,"ratio":"16:9","duration_ms":5000,"output_count":1,"image_count":0,"video_count":0,"audio_count":0}),
             format!("wrong frozen request: {found}"),
         )?;
         require(
@@ -333,7 +422,7 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
         "aborted identity did not fail closed",
     )?;
     let (code, found) = json_request(
-        app,
+        app.clone(),
         Method::GET,
         LOOKUP,
         &reader.api_key.value,
@@ -344,7 +433,42 @@ async fn run_lookup(pool: &PgPool) -> TestResult {
     require(
         code == StatusCode::OK && found["id"] == original.to_string(),
         "other namespace changed original video",
-    )
+    )?;
+    if canvas {
+        let reference = STANDARD.encode(include_bytes!(
+            "../../src/media_inputs/fixtures/blue-audio-2s.mp4"
+        ));
+        let body = json!({"workflow":"multimodal2video","model_version":model_id,
+            "video":[format!("data:video/mp4;base64,{reference}")],
+            "prompt":"fixture","duration":5,"video_resolution":resolution,"ratio":"16:9"});
+        let (code, admitted) = json_request(
+            app,
+            Method::POST,
+            "/v1/dreamina/videos/generations",
+            &owner.api_key.value,
+            Some("canvas-reference-video"),
+            Some(&body),
+        )
+        .await?;
+        require(
+            code == StatusCode::OK,
+            format!("reference video rejected: {code} {admitted}"),
+        )?;
+        let reserved: (i32, i64, i64) = sqlx::query_as(
+            "SELECT job.billable_units,account.held_micros,account.captured_micros
+              FROM jobs job JOIN billing_accounts account ON account.tenant_id=job.tenant_id
+              WHERE job.job_id::text=$1",
+        )
+        .bind(admitted["id"].as_str().unwrap_or_default())
+        .fetch_one(pool)
+        .await
+        .map_err(debug_error)?;
+        require(
+            reserved == (7, model.rate_micros * (5 + 7), 0),
+            format!("expected 5 generated + 2 referenced seconds, got {reserved:?}"),
+        )?;
+    }
+    Ok(())
 }
 
 async fn claim(

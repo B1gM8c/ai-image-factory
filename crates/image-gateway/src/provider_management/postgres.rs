@@ -4646,6 +4646,11 @@ fn default_model_aliases(
         ("grok-cli", "videos.generations") => "xai-videos-v1",
         ("dreamina-cli", "images.generations") => "dreamina-cli-images-v1",
         ("dreamina-canvas", "images.generations") if model_id == "5.5" => "dreamina-cli-images-v1",
+        ("dreamina-canvas", "videos.generations")
+            if crate::dreamina_canvas::is_canvas_video(model_id) =>
+        {
+            "dreamina-cli-videos-v1"
+        }
         ("dreamina-cli", "videos.generations") => "dreamina-cli-videos-v1",
         _ => return aliases,
     };
@@ -4709,6 +4714,11 @@ fn supported_api_profile(provider_id: &str, operation_id: &str, api_profile: &st
                 "dreamina-canvas",
                 "images.generations",
                 "dreamina-cli-images-v1"
+            )
+            | (
+                "dreamina-canvas",
+                "videos.generations",
+                "dreamina-cli-videos-v1"
             )
     )
 }

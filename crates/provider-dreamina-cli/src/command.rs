@@ -721,6 +721,9 @@ fn parse_video_model(value: &str) -> Result<VideoModelVersion, DreaminaSubmitCom
         "seedance2.0fast_vip" => Ok(VideoModelVersion::Seedance2_0FastVip),
         "seedance2.0mini" => Ok(VideoModelVersion::Seedance2_0Mini),
         "seedance2.5" => Ok(VideoModelVersion::Seedance2_5),
+        "seedance2.5flash" => Ok(VideoModelVersion::Seedance2_5Flash),
+        "seedance2.6" => Ok(VideoModelVersion::Seedance2_6),
+        "seedance2.6flash" => Ok(VideoModelVersion::Seedance2_6Flash),
         _ => Err(DreaminaSubmitCommandError::UnknownOfficialOption),
     }
 }

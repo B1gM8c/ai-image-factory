@@ -107,6 +107,9 @@ pub enum VideoModelVersion {
     Seedance2_0FastVip,
     Seedance2_0Mini,
     Seedance2_5,
+    Seedance2_5Flash,
+    Seedance2_6,
+    Seedance2_6Flash,
 }
 
 impl VideoModelVersion {
@@ -120,12 +123,53 @@ impl VideoModelVersion {
             Self::Seedance2_0FastVip => "seedance2.0fast_vip",
             Self::Seedance2_0Mini => "seedance2.0mini",
             Self::Seedance2_5 => "seedance2.5",
+            Self::Seedance2_5Flash => "seedance2.5flash",
+            Self::Seedance2_6 => "seedance2.6",
+            Self::Seedance2_6Flash => "seedance2.6flash",
         }
+    }
+
+    // These models exist in the official Canvas catalogue, not in the legacy generator.
+    pub const fn canvas_model(self) -> Option<&'static str> {
+        match self {
+            Self::Seedance2_5Flash => Some("seedance_2.5_flash"),
+            Self::Seedance2_6 => Some("seedance_2.6"),
+            Self::Seedance2_6Flash => Some("seedance_2.6_flash"),
+            _ => None,
+        }
+    }
+
+    pub const fn supports_long_video(self) -> bool {
+        matches!(self, Self::Seedance2_5) || self.canvas_model().is_some()
+    }
+
+    pub const fn reference_limits(self) -> (usize, usize, usize) {
+        match self {
+            Self::Seedance2_5 | Self::Seedance2_6 => (30, 10, 50),
+            Self::Seedance2_5Flash | Self::Seedance2_6Flash => (10, 5, 20),
+            _ => (9, 3, 12),
+        }
+    }
+
+    pub fn validate_canvas_prompt(self, prompt: &str) -> Result<(), RequestValidationError> {
+        // Never let an untrusted prompt read a node or resource from the shared Canvas.
+        if self.canvas_model().is_some()
+            && (prompt.contains("{{") || prompt.encode_utf16().count() > 15000)
+        {
+            return Err(RequestValidationError::InvalidPrompt);
+        }
+        Ok(())
     }
 
     pub(crate) const fn supports(self, resolution: VideoResolution) -> bool {
         match self {
-            Self::Seedance2_0Vip => matches!(
+            Self::Seedance2_5Flash => {
+                matches!(resolution, VideoResolution::P480 | VideoResolution::P720)
+            }
+            Self::Seedance2_6Flash => {
+                matches!(resolution, VideoResolution::P720 | VideoResolution::P1080)
+            }
+            Self::Seedance2_0Vip | Self::Seedance2_6 => matches!(
                 resolution,
                 VideoResolution::P720 | VideoResolution::P1080 | VideoResolution::K4
             ),
@@ -347,11 +391,8 @@ impl TextToVideoRequestV1 {
         ) {
             return Err(RequestValidationError::UnsupportedWorkflowModel);
         }
-        let maximum_duration = if model == VideoModelVersion::Seedance2_5 {
-            30
-        } else {
-            15
-        };
+        model.validate_canvas_prompt(&prompt)?;
+        let maximum_duration = if model.supports_long_video() { 30 } else { 15 };
         if !(4..=maximum_duration).contains(&duration_seconds) {
             return Err(RequestValidationError::InvalidVideoDuration(
                 duration_seconds,

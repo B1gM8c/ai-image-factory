@@ -365,7 +365,7 @@ async fn persist_customer_usage_facts_inner(
                 if video_output
                     && frozen_video_duration_seconds(
                         &context.request_dimensions_json,
-                        output.provider_id == "dreamina-cli",
+                        output.provider_id,
                     )? == i64::from(output.output_billable_units) =>
             {
                 (
@@ -379,7 +379,7 @@ async fn persist_customer_usage_facts_inner(
                 if video_output
                     && frozen_video_duration_seconds(
                         &context.request_dimensions_json,
-                        output.provider_id == "dreamina-cli",
+                        output.provider_id,
                     )? == i64::from(output.output_billable_units) =>
             {
                 (
@@ -523,14 +523,11 @@ async fn persist_customer_usage_facts_inner(
 
 fn frozen_video_duration_seconds(
     dimensions: &Value,
-    dreamina: bool,
+    provider: &str,
 ) -> Result<i64, CustomerUsageFactError> {
-    dimensions
-        .get("duration")
-        .and_then(Value::as_str)
-        .and_then(|duration| duration.parse::<i64>().ok())
-        .filter(|duration| (4..=if dreamina { 30 } else { 15 }).contains(duration))
-        .ok_or(CustomerUsageFactError::Conflict)
+    super::admission::video_duration_seconds(dimensions, Some(provider))
+        .map(|seconds| seconds as i64)
+        .map_err(|_| CustomerUsageFactError::Conflict)
 }
 
 fn frozen_multiframe_duration_ms(
@@ -613,10 +610,12 @@ mod tests {
     #[test]
     fn ordinary_seconds_usage_preserves_other_provider_limits() {
         assert_eq!(
-            frozen_video_duration_seconds(&json!({"duration":"30"}), true),
+            frozen_video_duration_seconds(&json!({"duration":"30"}), "dreamina-cli"),
             Ok(30)
         );
-        assert!(frozen_video_duration_seconds(&json!({"duration":"30"}), false).is_err());
-        assert!(frozen_video_duration_seconds(&json!({"duration_ms":"2500"}), true).is_err());
+        assert!(frozen_video_duration_seconds(&json!({"duration":"30"}), "grok-cli").is_err());
+        assert!(
+            frozen_video_duration_seconds(&json!({"duration_ms":"2500"}), "dreamina-cli").is_err()
+        );
     }
 }

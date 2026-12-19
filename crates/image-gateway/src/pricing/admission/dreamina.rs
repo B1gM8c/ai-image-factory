@@ -140,6 +140,18 @@ pub(crate) fn dreamina_pricing_facts(
             }
         }
     };
+    if crate::dreamina_canvas::is_canvas_video(&facts.provider_model_id) {
+        if api_profile != DREAMINA_VIDEOS_API_PROFILE {
+            return Err(AdmissionError::PricingUnavailable);
+        }
+        let input_ms = request.canvas_input_video_ms();
+        if input_ms > 0 {
+            facts
+                .dimensions
+                .insert("input_video_duration_ms".into(), input_ms.to_string());
+            facts.output_billable_units += input_ms.div_ceil(1000);
+        }
+    }
     let profile_matches = match facts.media_kind {
         "image" => matches!(
             api_profile,
@@ -269,7 +281,11 @@ mod tests {
     fn validate(command: DreaminaSubmitRequestV1, profile: &str) -> DreaminaPricingFacts {
         let facts = dreamina_pricing_facts(&command, profile).unwrap();
         let contract = find_contract_for_workflow(
-            "dreamina-cli",
+            if crate::dreamina_canvas::is_canvas_video(&facts.provider_model_id) {
+                crate::dreamina_canvas::CANVAS_PROVIDER_ID
+            } else {
+                "dreamina-cli"
+            },
             if facts.media_kind == "image" {
                 "generation"
             } else {
@@ -356,6 +372,50 @@ mod tests {
                 );
                 assert_eq!(frames.dimensions["input_image_count"], "2");
             }
+        }
+    }
+
+    #[test]
+    fn canvas_reference_price_matches_frozen_video_seconds() {
+        for model in [
+            VideoModelVersion::Seedance2_6,
+            VideoModelVersion::Seedance2_6Flash,
+            VideoModelVersion::Seedance2_5Flash,
+        ] {
+            let input = |name: &str| StagedTimedMediaV1::new(name, "a".repeat(64), 2250).unwrap();
+            let cmd: DreaminaSubmitRequestV1 = MultimodalToVideoRequestV1::new(
+                vec![image("one.png")],
+                vec![input("v1.mp4"), input("v2.mp4")],
+                vec![input("a.mp3")],
+                "pan",
+                model,
+                VideoRatio::R16x9,
+                30,
+                VideoResolution::P720,
+            )
+            .unwrap()
+            .into();
+            assert!(dreamina_pricing_facts(&cmd, ARK_CONTENT_GENERATION_API_PROFILE).is_err());
+            let facts = validate(cmd, DREAMINA_VIDEOS_API_PROFILE);
+            assert_eq!(facts.output_billable_units, 35);
+            assert_eq!(facts.dimensions["input_video_duration_ms"], "4500");
+            assert_eq!(facts.dimensions["duration"], "30");
+            let mut value = serde_json::to_value(&facts.dimensions).unwrap();
+            let provider = Some(crate::dreamina_canvas::CANVAS_PROVIDER_ID);
+            assert_eq!(
+                super::super::video_duration_seconds(&value, provider).unwrap(),
+                35
+            );
+            assert!(super::super::video_duration_seconds(&value, Some("dreamina-cli")).is_err());
+            for invalid in ["3999", "30001", "-1", "0"] {
+                value["input_video_duration_ms"] = invalid.into();
+                assert!(super::super::video_duration_seconds(&value, provider).is_err());
+            }
+            value
+                .as_object_mut()
+                .unwrap()
+                .remove("input_video_duration_ms");
+            assert!(super::super::video_duration_seconds(&value, provider).is_err());
         }
     }
 

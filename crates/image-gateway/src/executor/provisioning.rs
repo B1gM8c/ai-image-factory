@@ -21,7 +21,7 @@ use crate::{
     admission::{EDIT_COMMAND_SCHEMA, GENERATION_COMMAND_SCHEMA},
     providers::dreamina_canvas::{
         CANVAS_ADAPTER_REVISION, CANVAS_IMAGE_GENERATION_OPERATION, CANVAS_IMAGE_MODEL,
-        CANVAS_PROVIDER_ID, CANVAS_SUBMIT_COMMAND_SCHEMA,
+        CANVAS_PROVIDER_ID, CANVAS_VIDEO_GENERATION_OPERATION, CANVAS_VIDEO_MODELS,
     },
 };
 
@@ -563,6 +563,35 @@ pub async fn provision_dreamina_canvas_execution_profile(
     provisioning: &ExecutionProfileProvisioning,
     account_home: &std::path::Path,
 ) -> Result<ProvisionedExecutionProfile, ExecutionProfileProvisioningError> {
+    provision_canvas_profile(
+        pool,
+        provisioning,
+        account_home,
+        &CANVAS_IMAGE_GENERATION_OPERATION,
+    )
+    .await
+}
+
+pub async fn provision_dreamina_canvas_video_execution_profile(
+    pool: &PgPool,
+    provisioning: &ExecutionProfileProvisioning,
+    account_home: &std::path::Path,
+) -> Result<ProvisionedExecutionProfile, ExecutionProfileProvisioningError> {
+    provision_canvas_profile(
+        pool,
+        provisioning,
+        account_home,
+        &CANVAS_VIDEO_GENERATION_OPERATION,
+    )
+    .await
+}
+
+async fn provision_canvas_profile(
+    pool: &PgPool,
+    provisioning: &ExecutionProfileProvisioning,
+    account_home: &std::path::Path,
+    operation: &'static OperationDescriptor,
+) -> Result<ProvisionedExecutionProfile, ExecutionProfileProvisioningError> {
     use ExecutionProfileProvisioningError::{Conflict, InvalidInput};
 
     if provisioning.credential_revision != 1 || provisioning.max_concurrency != 1 {
@@ -580,8 +609,8 @@ pub async fn provision_dreamina_canvas_execution_profile(
         provisioning,
         ProvisioningBinding {
             provider_id: CANVAS_PROVIDER_ID,
-            command_schema: CANVAS_SUBMIT_COMMAND_SCHEMA,
-            operation: &CANVAS_IMAGE_GENERATION_OPERATION,
+            command_schema: operation.command_schema,
+            operation,
             adapter_revision: CANVAS_ADAPTER_REVISION,
             advisory_lock_key: "factoryctl.provision-dreamina-canvas-profile",
         },
@@ -613,41 +642,50 @@ pub async fn provision_dreamina_canvas_execution_profile(
     if environment.rows_affected() != 1 {
         return Err(Conflict);
     }
-    sqlx::query(
-        r#"
-        INSERT INTO provider_models (
-          provider_id, model_id, execution_model_id, media_kind, display_name,
-          adapter_state, lifecycle_state, operation_ids, source_kind,
-          first_seen_at_ms, last_seen_at_ms
+    let video = operation.id == CANVAS_VIDEO_GENERATION_OPERATION.id;
+    let media = if video { "video" } else { "image" };
+    for model in if video { CANVAS_VIDEO_MODELS } else { &["5.5"] } {
+        let (execution, name) = match *model {
+            "5.5" => (CANVAS_IMAGE_MODEL, "Seedream 5.5"),
+            "seedance2.6" => (*model, "Seedance 2.6"),
+            "seedance2.6flash" => (*model, "Seedance 2.6 Flash"),
+            "seedance2.5flash" => (*model, "Seedance 2.5 Flash"),
+            _ => return Err(InvalidInput),
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO provider_models (
+              provider_id, model_id, execution_model_id, media_kind, display_name,
+              adapter_state, lifecycle_state, operation_ids, source_kind,
+              first_seen_at_ms, last_seen_at_ms
+            )
+            VALUES ($1, $2, $3, $4, $5, 'supported', 'enabled', ARRAY[$6]::TEXT[], 'adapter_contract', $7, $7)
+            ON CONFLICT (provider_id, model_id, media_kind) DO NOTHING
+            "#,
         )
-        VALUES ($1, '5.5', $2, 'image', 'Seedream 5.5', 'supported', 'enabled',
-                ARRAY['images.generations']::TEXT[], 'adapter_contract', $3, $3)
-        ON CONFLICT (provider_id, model_id, media_kind) DO NOTHING
-        "#,
-    )
-    .bind(CANVAS_PROVIDER_ID)
-    .bind(CANVAS_IMAGE_MODEL)
-    .bind(now)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_sql_error)?;
-    let model_matches: bool = sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-          SELECT 1 FROM provider_models
-          WHERE provider_id = $1 AND model_id = '5.5' AND execution_model_id = $2
-            AND media_kind = 'image' AND adapter_state = 'supported'
-            AND operation_ids = ARRAY['images.generations']::TEXT[]
+        .bind(CANVAS_PROVIDER_ID).bind(model).bind(execution).bind(media).bind(name).bind(operation.id).bind(now)
+        .execute(&mut *tx).await.map_err(map_sql_error)?;
+        let model_matches: bool = sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+              SELECT 1 FROM provider_models
+              WHERE provider_id = $1 AND model_id = $2 AND execution_model_id = $3
+                AND media_kind = $4 AND adapter_state = 'supported'
+                AND operation_ids = ARRAY[$5]::TEXT[]
+            )
+            "#,
         )
-        "#,
-    )
-    .bind(CANVAS_PROVIDER_ID)
-    .bind(CANVAS_IMAGE_MODEL)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_sql_error)?;
-    if !model_matches {
-        return Err(Conflict);
+        .bind(CANVAS_PROVIDER_ID)
+        .bind(model)
+        .bind(execution)
+        .bind(media)
+        .bind(operation.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sql_error)?;
+        if !model_matches {
+            return Err(Conflict);
+        }
     }
     tx.commit().await.map_err(map_sql_error)?;
     Ok(provisioned)

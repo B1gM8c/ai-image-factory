@@ -9,7 +9,8 @@ use std::{
 use uuid::Uuid;
 
 use gpt_image_2_gateway::executor::{
-    provision_dreamina_canvas_execution_profile, provision_grok_video_v2_execution_profile,
+    provision_dreamina_canvas_execution_profile, provision_dreamina_canvas_video_execution_profile,
+    provision_grok_video_v2_execution_profile,
 };
 use gpt_image_2_gateway::{
     BlockedTerminalRequeueError, CodexExecutionProfileProvisioning, CodexProfileProvisioningError,
@@ -50,6 +51,7 @@ enum Command {
     ProvisionGrokVideoProfile,
     ProvisionGrokVideoV2Profile,
     ProvisionDreaminaCanvasProfile,
+    ProvisionDreaminaCanvasVideoProfile,
     ServeDreaminaCanvasKeyring,
     ProvisionGrokVideoProfileReplacement {
         source_profile_key: String,
@@ -167,7 +169,7 @@ where
 {
     let mut args = args.into_iter();
     let command = args.next().ok_or_else(|| {
-        "missing command: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
+        "missing command: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `provision-dreamina-canvas-video-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
             .to_string()
     })?;
     let command = match command.as_ref() {
@@ -187,6 +189,7 @@ where
         "provision-grok-video-profile" => Command::ProvisionGrokVideoProfile,
         "provision-grok-video-v2-profile" => Command::ProvisionGrokVideoV2Profile,
         "provision-dreamina-canvas-profile" => Command::ProvisionDreaminaCanvasProfile,
+        "provision-dreamina-canvas-video-profile" => Command::ProvisionDreaminaCanvasVideoProfile,
         "serve-dreamina-canvas-keyring" => Command::ServeDreaminaCanvasKeyring,
         "provision-grok-video-profile-replacement" => {
             let source_profile_key = required_argument(
@@ -674,7 +677,7 @@ where
         }
         value => {
             return Err(format!(
-                "unknown command `{value}`: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
+                "unknown command `{value}`: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `provision-dreamina-canvas-video-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
             ));
         }
     };
@@ -752,6 +755,7 @@ async fn main() -> Result<(), ImageGatewayError> {
         | Command::ReconcileExecutionProfileRoutes
         | Command::ReconcileDreaminaProfiles
         | Command::ProvisionDreaminaCanvasProfile
+        | Command::ProvisionDreaminaCanvasVideoProfile
         | Command::ReconcileInlineCustomerSettlement { .. }
         | Command::ResolveDreaminaAcceptedTerminal { .. }
         | Command::ResolveDreaminaComplianceRejection { .. }
@@ -854,14 +858,17 @@ async fn main() -> Result<(), ImageGatewayError> {
                 provisioned.execution_profile_id
             );
         }
-        Command::ProvisionDreaminaCanvasProfile => {
+        Command::ProvisionDreaminaCanvasProfile | Command::ProvisionDreaminaCanvasVideoProfile => {
             verify_migrations(&pool).await?;
             let home = absolute_env_path("EXECUTOR_CANVAS_CREDENTIAL_HOME")?;
             let fingerprint = required_env("EXECUTOR_CANVAS_ACCOUNT_FINGERPRINT_SHA256")?;
             let provisioning = provisioning_from_env(fingerprint)?;
-            let profile = provision_dreamina_canvas_execution_profile(&pool, &provisioning, &home)
-                .await
-                .map_err(|error| map_provisioning_error("Dreamina Canvas", error))?;
+            let profile = if matches!(command, Command::ProvisionDreaminaCanvasVideoProfile) {
+                provision_dreamina_canvas_video_execution_profile(&pool, &provisioning, &home).await
+            } else {
+                provision_dreamina_canvas_execution_profile(&pool, &provisioning, &home).await
+            }
+            .map_err(|error| map_provisioning_error("Dreamina Canvas", error))?;
             println!(
                 "Canvas execution profile provisioned: {}\nCanvas provider account: {}\nCanvas credential pool: {}",
                 profile.execution_profile_id,
@@ -1803,6 +1810,11 @@ mod tests {
             Ok(Command::ProvisionDreaminaCanvasProfile)
         );
         assert!(parse_command(["provision-dreamina-canvas-profile", "unexpected"]).is_err());
+        assert!(matches!(
+            parse_command(["provision-dreamina-canvas-video-profile"]),
+            Ok(Command::ProvisionDreaminaCanvasVideoProfile)
+        ));
+        assert!(parse_command(["provision-dreamina-canvas-video-profile", "unexpected"]).is_err());
     }
 
     #[test]
@@ -2463,7 +2475,7 @@ mod tests {
     fn rejects_missing_command() {
         assert_eq!(
             parse_command([] as [&str; 0]),
-            Err("missing command: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`".to_string())
+            Err("missing command: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `provision-dreamina-canvas-video-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`".to_string())
         );
     }
 
@@ -2472,7 +2484,7 @@ mod tests {
         assert_eq!(
             parse_command(["status"]),
             Err(
-                "unknown command `status`: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
+                "unknown command `status`: expected `migrate`, `bootstrap-admin`, `provision-codex-profile`, `provision-codex-cli-edit-profile`, `provision-grok-profile`, `provision-grok-video-profile`, `provision-grok-video-v2-profile`, `provision-dreamina-canvas-profile`, `provision-dreamina-canvas-video-profile`, `serve-dreamina-canvas-keyring`, `provision-grok-image-profile-replacement`, `provision-grok-edit-profile-replacement`, `provision-grok-video-profile-replacement`, `reconcile-execution-profile-routes`, `reconcile-dreamina-profiles`, `reconcile-inline-customer-settlement`, `terminalize-unstarted-job`, `cancel-unlaunched-job`, `refresh-provider-quota`, `refresh-codex-credential`, `resolve-dreamina-accepted-terminal`, `resolve-dreamina-compliance-rejection`, `resolve-dreamina-image-success`, `resolve-dreamina-video-success`, `resolve-dreamina-video-archive`, `confirm-dreamina-video-cancellation`, `confirm-dreamina-video-supplement-cancellation`, `prepare-dreamina-image-supplement`, `dispatch-dreamina-image-supplement`, `poll-dreamina-image-supplement`, `publish-dreamina-image-supplement`, `prepare-dreamina-video-supplement`, `prepare-dreamina-video-supplement-successor`, `dispatch-dreamina-video-supplement`, `poll-dreamina-video-supplement`, `recover-dreamina-video-supplement-acceptance`, or `retry-blocked-terminal`"
                     .to_string()
             )
         );

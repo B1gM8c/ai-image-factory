@@ -3273,6 +3273,12 @@ enum DreaminaVideoModelDoc {
     Mini,
     #[serde(rename = "seedance2.5")]
     V2_5,
+    #[serde(rename = "seedance2.5flash")]
+    V2_5Flash,
+    #[serde(rename = "seedance2.6")]
+    V2_6,
+    #[serde(rename = "seedance2.6flash")]
+    V2_6Flash,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

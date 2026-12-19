@@ -55,24 +55,24 @@ pub(super) fn patch_schemas(document: &mut Value) {
     let mut text_video = workflow(video_base.clone(), "text2video");
     let video_models = json!({
         "type": ["string", "null"], "default": "seedance2.0fast",
-        "enum": [null, "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini", "seedance2.5"]
+        "enum": [null, "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini", "seedance2.5", "seedance2.5flash", "seedance2.6", "seedance2.6flash"]
     });
     text_video["properties"]["model_version"] = video_models;
     text_video["properties"]["ratio"]["description"] = json!("Defaults to 16:9.");
     text_video["properties"]["duration"]["description"] = json!(
-        "Integer seconds, default 5. Seedance 2.5 supports 4-30; Seedance 2.0 variants support 4-15."
+        "Integer seconds, default 5. Seedance 2.5 and 2.6 (including Flash) support 4-30; Seedance 2.0 variants support 4-15."
     );
     text_video["properties"]["video_resolution"]["description"] = json!(
-        "Seedance 2.5 supports 480p/720p/1080p; seedance2.0_vip supports 720p/1080p/4k; other listed models support 720p only."
+        "Seedance 2.6 supports 720p/1080p/4k, 2.6 Flash 720p/1080p, 2.5 Flash 480p/720p, 2.5 480p/720p/1080p; seedance2.0_vip supports 720p/1080p/4k; other listed models support 720p only."
     );
     let mut first_video = workflow(video_base, "image2video");
     first_video["properties"]["model_version"]["default"] = json!("seedance2.0_vip");
     first_video["properties"]["image"] = image_input.clone();
     first_video["properties"]["ratio"]["description"] = json!(
-        "Omit to preserve the source image geometry. Seedance 2.5 rejects an explicit ratio. Seedance 1.x accepts a ratio only when it matches the input image."
+        "Canvas models default to 16:9. Other models may omit to preserve the source image geometry. Seedance 2.5 rejects an explicit ratio. Seedance 1.x accepts a ratio only when it matches the input image."
     );
     first_video["properties"]["duration"]["description"] = json!(
-        "Integer seconds, default 5. seedance1.0fast: 5-10; seedance1.5pro: 5-12; Seedance 2.0: 4-15; Seedance 2.5: 4-30."
+        "Integer seconds, default 5. seedance1.0fast: 5-10; seedance1.5pro: 5-12; Seedance 2.0: 4-15; Seedance 2.5 and 2.6 (including Flash): 4-30."
     );
     first_video["properties"]["video_resolution"] =
         text_video["properties"]["video_resolution"].clone();
@@ -87,7 +87,7 @@ pub(super) fn patch_schemas(document: &mut Value) {
     frames_video["properties"]["last"] = image_input.clone();
     frames_video["properties"]["model_version"] = json!({
         "type": ["string", "null"], "default": "seedance2.0_vip",
-        "enum": [null, "seedance1.5pro", "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini", "seedance2.5"]
+        "enum": [null, "seedance1.5pro", "seedance2.0", "seedance2.0fast", "seedance2.0_vip", "seedance2.0fast_vip", "seedance2.0mini", "seedance2.5", "seedance2.5flash", "seedance2.6", "seedance2.6flash"]
     });
     frames_video["required"] = json!(["workflow", "prompt", "video_resolution", "first", "last"]);
 
@@ -136,7 +136,7 @@ pub(super) fn patch_schemas(document: &mut Value) {
         {"required": ["audio"], "properties": {"audio": {"minItems": 1}}}
     ]);
     multimodal["description"] = json!(
-        "At least one reference is required. Seedance 2.5 allows up to 30 images, 10 videos, 10 audios and 50 inputs total, including audio-only input. Seedance 2.0 allows 9 images, 3 videos, 3 audios and 12 inputs total, and requires an image or video. Each video/audio must be at least 2 seconds; each item and the sum within each timed-media category must be at most 30 seconds for 2.5, or 15 seconds for 2.0. Durations are measured from the input bytes."
+        "At least one reference is required. Seedance 2.5 Flash and 2.6 Flash allow 10 images, 5 videos, 5 audios and 20 total. Canvas video references add their combined duration rounded up to whole seconds to the billable duration. Seedance 2.5 and 2.6 allow up to 30 images, 10 videos, 10 audios and 50 inputs total, including audio-only input. Seedance 2.0 allows 9 images, 3 videos, 3 audios and 12 inputs total, and requires an image or video. Each video/audio must be at least 2 seconds; each item and the sum within each timed-media category must be at most 30 seconds for 2.5 and 2.6 including Flash, or 15 seconds for 2.0. Durations are measured from the input bytes."
     );
 
     for (name, variants) in [
