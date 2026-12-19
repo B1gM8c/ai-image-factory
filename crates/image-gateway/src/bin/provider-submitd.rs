@@ -16,6 +16,7 @@ use gpt_image_2_gateway::{
     },
     dreamina_canvas::{
         CANVAS_PROVIDER_ID, CanvasCliConfig, CanvasCliProcessConfig, CanvasCliSubmitCodec,
+        CanvasVideoSubmitCodec,
     },
     executor::validate_dreamina_canvas_home,
     init_telemetry, prepare_dreamina_account_home,
@@ -294,16 +295,29 @@ async fn main() -> Result<(), ImageGatewayError> {
             cli.verify_authenticated().await.map_err(|_| {
                 ImageGatewayError::config("Canvas OAuth profile is unavailable to the submitter")
             })?;
-            run_submitter(
-                &config,
-                &profile,
-                executor_store,
-                provider_store,
-                workspace_root,
-                input_blobs,
-                CanvasCliSubmitCodec::new(cli),
-            )
-            .await?;
+            if profile.operation_id() == "videos.generations" {
+                run_submitter(
+                    &config,
+                    &profile,
+                    executor_store,
+                    provider_store,
+                    workspace_root,
+                    input_blobs,
+                    CanvasVideoSubmitCodec::new(cli),
+                )
+                .await?;
+            } else {
+                run_submitter(
+                    &config,
+                    &profile,
+                    executor_store,
+                    provider_store,
+                    workspace_root,
+                    input_blobs,
+                    CanvasCliSubmitCodec::new(cli),
+                )
+                .await?;
+            }
         }
         None => {
             let codec = DreaminaCliSubmitCodecV1::from_runtime_profile(

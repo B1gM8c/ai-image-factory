@@ -247,6 +247,9 @@ fn reference_video_models_enforce_workflow_and_duration_boundaries() {
         (VideoModelVersion::Seedance2_0FastVip, 4, 15),
         (VideoModelVersion::Seedance2_0Mini, 4, 15),
         (VideoModelVersion::Seedance2_5, 4, 30),
+        (VideoModelVersion::Seedance2_5Flash, 4, 30),
+        (VideoModelVersion::Seedance2_6, 4, 30),
+        (VideoModelVersion::Seedance2_6Flash, 4, 30),
     ];
     for (model, min, max) in models {
         for duration in [min, max] {
@@ -271,7 +274,15 @@ fn reference_video_models_enforce_workflow_and_duration_boundaries() {
         ] {
             let accepted = match model {
                 VideoModelVersion::Seedance2_5 => resolution != VideoResolution::K4,
-                VideoModelVersion::Seedance2_0Vip => resolution != VideoResolution::P480,
+                VideoModelVersion::Seedance2_5Flash => {
+                    matches!(resolution, VideoResolution::P480 | VideoResolution::P720)
+                }
+                VideoModelVersion::Seedance2_6Flash => {
+                    matches!(resolution, VideoResolution::P720 | VideoResolution::P1080)
+                }
+                VideoModelVersion::Seedance2_0Vip | VideoModelVersion::Seedance2_6 => {
+                    resolution != VideoResolution::P480
+                }
                 _ => resolution == VideoResolution::P720,
             };
             assert_eq!(options(model, None, min, resolution).is_ok(), accepted);
@@ -697,4 +708,45 @@ fn execution_checks_staged_digest_regular_file_and_workspace_binding() {
         policy.command_spec(&request),
         Err(DreaminaCliPolicyError::InvalidStagedInput)
     ));
+}
+
+#[test]
+fn canvas_only_requests_cannot_fall_through_to_native_argv_or_use_canvas_tokens() {
+    for model in [
+        VideoModelVersion::Seedance2_6,
+        VideoModelVersion::Seedance2_6Flash,
+        VideoModelVersion::Seedance2_5Flash,
+    ] {
+        let request = DreaminaSubmitRequestV1::from(
+            TextToVideoRequestV1::new("pan", model, VideoRatio::R16x9, 30, VideoResolution::P720)
+                .unwrap(),
+        );
+        assert!(matches!(
+            request.argv(),
+            Err(DreaminaCliPolicyError::CanvasModelRequiresCanvas)
+        ));
+        assert!(
+            TextToVideoRequestV1::new(
+                "{{res:private}}",
+                model,
+                VideoRatio::R16x9,
+                5,
+                VideoResolution::P720
+            )
+            .is_err()
+        );
+        let (max_images, max_timed, _) = model.reference_limits();
+        assert!(
+            multimodal(
+                model,
+                images(max_images),
+                timed("video", max_timed, 2000),
+                timed("audio", max_timed, 2000)
+            )
+            .is_ok()
+        );
+        assert!(multimodal(model, images(max_images + 1), vec![], vec![]).is_err());
+        assert!(multimodal(model, vec![], vec![], timed("audio", 1, 2000)).is_ok());
+        assert!(multimodal(model, vec![], timed("video", max_timed + 1, 2000), vec![]).is_err());
+    }
 }

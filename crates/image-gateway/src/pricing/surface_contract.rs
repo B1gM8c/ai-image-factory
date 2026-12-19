@@ -76,6 +76,7 @@ pub struct ImageDimensionVariant {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum Constraint {
     DreaminaWorkflow,
+    CanvasVideo,
     ExactlyOnePresenceBranch(&'static [PresenceBranch]),
     ConditionalPresence {
         selector: Selector,
@@ -375,7 +376,7 @@ impl OutputCardinality {
 impl Constraint {
     fn validate(self, request: &SurfaceRequest<'_>) -> Result<(), ValidationError> {
         match self {
-            Self::DreaminaWorkflow => dreamina::validate(request),
+            Self::DreaminaWorkflow | Self::CanvasVideo => dreamina::validate(request),
             Self::ExactlyOnePresenceBranch(branches) => {
                 let matches = branches
                     .iter()
@@ -1017,6 +1018,24 @@ const CONTRACTS: &[PricingSurfaceContract] = &[
         support: SurfaceSupport::Supported,
     },
     PricingSurfaceContract {
+        contract_id: "dreamina-canvas.videos.generations.v1",
+        contract_version: 1,
+        provider_id: crate::dreamina_canvas::CANVAS_PROVIDER_ID,
+        route_operation: "videos.generations",
+        pricing_operation: "video_generation",
+        command_schema: image_provider_dreamina_cli::DREAMINA_SUBMIT_COMMAND_SCHEMA,
+        media_kind: "video",
+        api_profiles: &["dreamina-cli-videos-v1"],
+        provider_models: crate::dreamina_canvas::CANVAS_VIDEO_MODELS,
+        dimensions: dreamina::CANVAS_VIDEO_DIMENSIONS,
+        constraints: &[Constraint::CanvasVideo],
+        output_cardinality: OutputCardinality::Fixed(1),
+        metering_bases: VIDEO_OUTPUT_BASES,
+        normalizer_key: "dreamina-canvas.video.v1",
+        normalizer_revision: 1,
+        support: SurfaceSupport::Supported,
+    },
+    PricingSurfaceContract {
         contract_id: "dreamina-cli.videos.generations.pricing-surface",
         contract_version: 3,
         provider_id: "dreamina-cli",
@@ -1124,7 +1143,10 @@ pub(super) fn find_contract_for_workflow(
                 && contract.command_schema == command_schema
                 && contract.media_kind == media_kind
         }),
-        (_, None) => {
+        (_, None)
+        | ("dreamina-canvas", Some("image2video" | "frames2video" | "multimodal2video"))
+            if workflow.is_none() || media_kind == "video" =>
+        {
             find_contract_for_pricing(provider_id, pricing_operation, command_schema, media_kind)
         }
         _ => None,
@@ -1155,7 +1177,7 @@ mod tests {
 
     #[test]
     fn registry_identity_and_hash_are_deterministic() {
-        assert_eq!(registry().len(), 9);
+        assert_eq!(registry().len(), 10);
         assert_eq!(registry_hash(), registry_hash());
         assert_eq!(registry_hash().len(), 64);
         let generation = contract("openai-codex.images.generations.pricing-surface")

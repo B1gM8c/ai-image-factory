@@ -60,6 +60,16 @@ pub trait GatedCliSubmitCodec: Send + Sync + 'static {
         workspace: &WorkingDirectory,
     ) -> Result<GatedCliCommand, ProviderFailure>;
 
+    /// Register already verified, staged inputs before the paid gate. This hook must
+    /// never dispatch a generation and must not depend on a retry to learn resource IDs.
+    fn register_inputs(
+        &self,
+        _call: &ProviderSubmitDriverCall<Self::Payload>,
+        _workspace: &WorkingDirectory,
+    ) -> impl Future<Output = Result<(), ProviderFailure>> + Send {
+        async { Ok(()) }
+    }
+
     /// Transport projection used only by the normal one-shot submit driver.
     /// Operator recovery reconstructs `command` without changing historical argv.
     fn normal_command(
@@ -245,6 +255,24 @@ where
             return Err(local_process_failure(
                 "provider_submit_workspace_binding_mismatch",
             ));
+        }
+        if !call.inputs().is_empty() {
+            let remaining = Duration::from_millis(call.remaining_budget_ms())
+                .saturating_sub(prepare_started.elapsed());
+            let registered = tokio::time::timeout(
+                remaining,
+                self.codec.register_inputs(call, &working_directory),
+            )
+            .await;
+            if !matches!(registered, Ok(Ok(()))) {
+                self.cleanup_workspace(&process).await;
+                return Err(match registered {
+                    Ok(Err(failure)) if failure.effect() == EffectCertainty::NoRemoteEffect => {
+                        failure
+                    }
+                    _ => local_process_failure("provider_submit_input_registration_failed"),
+                });
+            }
         }
         if prepare_started.elapsed() >= Duration::from_millis(call.remaining_budget_ms()) {
             self.cleanup_workspace(&process).await;

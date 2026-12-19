@@ -93,6 +93,40 @@ async fn dreamina_canvas_provisioned_account_routes_only_its_compatible_model() 
     assert_eq!(mapping.public_model_id, "5.5");
     assert_eq!(mapping.execution_model_id, CANVAS_IMAGE_MODEL);
 
+    // Adding a separate video profile must neither replace the image profile nor
+    // publish models on a native/Ark route.
+    let mut video_provisioning = provisioning.clone();
+    video_provisioning.profile_key = "canvas-video-test".into();
+    let video = crate::executor::provision_dreamina_canvas_video_execution_profile(
+        &pool,
+        &video_provisioning,
+        &home,
+    )
+    .await
+    .unwrap();
+    assert_eq!(video.provider_account_id, account.provider_account_id);
+    assert_ne!(video.execution_profile_id, account.execution_profile_id);
+    let mut video_route = request.clone();
+    video_route.route_key = "canvas-video-route".into();
+    video_route.operation_id = "videos.generations".into();
+    let created = service.create_route(video_route).await.unwrap();
+    assert_eq!(created.command_schema, DREAMINA_SUBMIT_COMMAND_SCHEMA);
+    assert_eq!(created.model_mappings.len(), 3);
+    for name in crate::dreamina_canvas::CANVAS_VIDEO_MODELS {
+        assert!(
+            created
+                .model_mappings
+                .iter()
+                .any(|mapping| mapping.api_profile == "dreamina-cli-videos-v1"
+                    && mapping.public_model_id == *name
+                    && mapping.execution_model_id == *name)
+        );
+    }
+    let preserved = provision_dreamina_canvas_execution_profile(&pool, &provisioning, &home)
+        .await
+        .unwrap();
+    assert_eq!(preserved.execution_profile_id, account.execution_profile_id);
+
     request.route_key = "native-invalid".into();
     request.provider_id = DREAMINA_PROVIDER_ID.into();
     let error = service.create_route(request).await.unwrap_err();

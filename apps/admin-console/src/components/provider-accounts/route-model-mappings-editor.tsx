@@ -273,6 +273,16 @@ export function apiProfilesFor(
     return [{ id: "xai-images-v1", label: "xAI Images API" }];
   if (providerId === "grok-cli" && operationId === "videos.generations")
     return [{ id: "xai-videos-v1", label: "xAI Video API" }];
+  if (providerId === "dreamina-canvas" && operationId === "videos.generations")
+    return [{
+      id: "dreamina-cli-videos-v1",
+      label: localize(t, {
+        en: "Dreamina Canvas · Seedance",
+        "zh-CN": "即梦画布 · Seedance 视频",
+        ja: "Dreamina Canvas · Seedance",
+        ko: "Dreamina Canvas · Seedance",
+      }),
+    }];
   if (providerId === "dreamina-canvas" && operationId === "images.generations")
     return [{
       id: "dreamina-cli-images-v1",
@@ -453,6 +463,10 @@ function defaultPublicModelId(
   providerModelId: string,
   providerId: string,
 ): string | null {
+  if (providerId === "dreamina-canvas" && apiProfile === "dreamina-cli-videos-v1")
+    return ["seedance2.6", "seedance2.6flash", "seedance2.5flash"].includes(providerModelId)
+      ? providerModelId
+      : null;
   if (providerId === "dreamina-canvas")
     return apiProfile === "dreamina-cli-images-v1" && providerModelId === "5.5" ? "5.5" : null;
   if (apiProfile === "volcengine-ark-images-v3") {

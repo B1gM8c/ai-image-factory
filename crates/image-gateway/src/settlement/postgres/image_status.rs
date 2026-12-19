@@ -278,10 +278,14 @@ pub(super) async fn lookup(
               WHERE attribution.job_id = identity.job_id AND attribution.project_id = $2
                 AND job.tenant_id = $1
                 AND (job.provider_id = 'dreamina-cli' OR (job.provider_id = 'dreamina-canvas'
-                  AND identity.api_profile = 'dreamina-cli-images-v1' AND identity.operation = 'generation'
                   AND EXISTS (SELECT 1 FROM job_payloads payload WHERE payload.job_id = job.job_id
-                    AND payload.command_schema = 'dreamina-canvas.submit.v1'
-                    AND payload.command_json->>'model_version' = '5.5')))
+                    AND ((identity.api_profile = 'dreamina-cli-images-v1' AND identity.operation = 'generation'
+                          AND payload.command_schema = 'dreamina-canvas.submit.v1'
+                          AND payload.command_json->>'model_version' = '5.5')
+                      OR (identity.api_profile = 'dreamina-cli-videos-v1' AND identity.operation = 'video_generation'
+                          AND job.operation = identity.operation AND job.model = ANY($7::TEXT[])
+                          AND payload.command_schema = 'dreamina-cli.submit.v1'
+                          AND payload.command_json->>'model_version' = job.model)))))
                 AND ($6::UUID IS NULL OR attribution.actor_user_id = $6)
           ))
         "#,
@@ -292,6 +296,7 @@ pub(super) async fn lookup(
     .bind(operation)
     .bind(key_digest)
     .bind(actor_user_id)
+    .bind(crate::dreamina_canvas::CANVAS_VIDEO_MODELS)
     .fetch_optional(&store.pool)
     .await
     .map_err(settlement_unavailable)?;
@@ -327,7 +332,7 @@ pub(super) async fn video_lookup_projection(
           AND session.operation = job.operation
         WHERE job.job_id = $1 AND job.tenant_id = $2 AND attribution.project_id = $3
           AND ($4::UUID IS NULL OR attribution.actor_user_id = $4)
-          AND job.provider_id = 'dreamina-cli' AND job.operation = 'video_generation'"#,
+          AND job.provider_id IN ('dreamina-cli', 'dreamina-canvas') AND job.operation = 'video_generation'"#,
     )
     .bind(job_id)
     .bind(tenant_id)

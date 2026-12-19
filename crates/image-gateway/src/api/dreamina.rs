@@ -463,7 +463,7 @@ async fn create_video_with_optional_route(
             resolve_request_model(
                 state,
                 &mut auth,
-                image_provider_dreamina_cli::PROVIDER_ID,
+                video_provider(request.model_version.as_deref().unwrap_or_default()),
                 "videos.generations",
                 DREAMINA_VIDEOS_API_PROFILE,
                 request.model_version.as_deref(),
@@ -473,11 +473,22 @@ async fn create_video_with_optional_route(
         }
     };
     if let Some(resolved) = resolved {
+        validate_resolved_dreamina_route(
+            &resolved,
+            DREAMINA_VIDEOS_API_PROFILE,
+            "videos.generations",
+        )?;
         public_model_id = resolved.public_model_id;
         execution_model_id = Some(resolved.execution_model_id);
         request.model_version = Some(resolved.provider_model_id);
     }
-    if contract == AdmissionContract::CustomerPricingV4 && execution_model_id.is_none() {
+    if (contract == AdmissionContract::CustomerPricingV4 && execution_model_id.is_none())
+        || (request
+            .model_version
+            .as_deref()
+            .is_some_and(crate::dreamina_canvas::is_canvas_video)
+            && contract != AdmissionContract::CustomerPricingV4)
+    {
         return Err(ImageGatewayError::service_unavailable(
             "customer pricing requires an enabled model route",
         ));
@@ -653,7 +664,11 @@ async fn resolve_workflow_route(
     let resolved = resolve_request_model(
         state,
         auth,
-        image_provider_dreamina_cli::PROVIDER_ID,
+        if profile == DREAMINA_VIDEOS_API_PROFILE {
+            video_provider(requested)
+        } else {
+            image_provider_dreamina_cli::PROVIDER_ID
+        },
         operation,
         profile,
         Some(requested),
@@ -880,12 +895,25 @@ async fn cleanup_workflow(
         .map_err(|_| ImageGatewayError::service_unavailable("Dreamina input cleanup unavailable"))
 }
 
+fn video_provider(model: &str) -> &'static str {
+    if crate::dreamina_canvas::is_canvas_video(model) {
+        CANVAS_PROVIDER_ID
+    } else {
+        image_provider_dreamina_cli::PROVIDER_ID
+    }
+}
+
 fn validate_resolved_dreamina_route(
     resolved: &ResolvedModelRoute,
     api_profile: &str,
     operation_id: &str,
 ) -> Result<(), ImageGatewayError> {
-    if resolved.provider_id != image_provider_dreamina_cli::PROVIDER_ID
+    let canvas = crate::dreamina_canvas::is_canvas_video(&resolved.provider_model_id);
+    if resolved.provider_id != video_provider(&resolved.provider_model_id)
+        || (canvas
+            && (api_profile != DREAMINA_VIDEOS_API_PROFILE
+                || operation_id != "videos.generations"
+                || resolved.execution_model_id != resolved.provider_model_id))
         || resolved.api_profile != api_profile
         || resolved.operation_id != operation_id
         || resolved.command_schema != image_provider_dreamina_cli::DREAMINA_SUBMIT_COMMAND_SCHEMA

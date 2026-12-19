@@ -18,7 +18,7 @@ use gpt_image_2_gateway::{
     },
     dreamina_canvas::{
         CANVAS_ADAPTER_REVISION, CANVAS_IMAGE_GENERATION_OPERATION, CANVAS_PROVIDER_ID,
-        CANVAS_SUBMIT_COMMAND_SCHEMA,
+        CANVAS_SUBMIT_COMMAND_SCHEMA, CANVAS_VIDEO_GENERATION_OPERATION,
     },
     identify_executor_profile_binding, init_telemetry,
 };
@@ -399,6 +399,12 @@ fn validate_handoff_profile(profile: &ExecutorExecutionProfile) -> Result<(), ()
             CANVAS_ADAPTER_REVISION,
             "images.generations",
         ) if profile.max_concurrency == 1 => CANVAS_IMAGE_GENERATION_OPERATION,
+        (
+            CANVAS_PROVIDER_ID,
+            DREAMINA_SUBMIT_COMMAND_SCHEMA,
+            CANVAS_ADAPTER_REVISION,
+            "videos.generations",
+        ) if profile.max_concurrency == 1 => CANVAS_VIDEO_GENERATION_OPERATION,
         (
             DREAMINA_PROVIDER_ID,
             DREAMINA_SUBMIT_COMMAND_SCHEMA,

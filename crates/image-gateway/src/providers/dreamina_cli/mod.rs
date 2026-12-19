@@ -36,7 +36,7 @@ mod credential_environment;
 mod poll;
 mod preacceptance_upload;
 mod submit_recovery;
-pub(crate) use poll::{ordered_image_outputs, pending_progress};
+pub(crate) use poll::{ArtifactSinkBridge, ordered_image_outputs, pending_progress};
 pub(crate) use preacceptance_upload::is_dreamina_material_upload_failure;
 
 pub use capacity_query::{

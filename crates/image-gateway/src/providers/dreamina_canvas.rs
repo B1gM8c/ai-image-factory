@@ -1,4 +1,8 @@
-//! Pinned official Canvas CLI transport for a single Seedream 5.5 text image.
+//! Pinned official Canvas CLI transport. Image and video profiles are isolated.
+mod video;
+pub use video::{
+    CANVAS_VIDEO_GENERATION_OPERATION, CANVAS_VIDEO_MODELS, CanvasVideoSubmitCodec, is_canvas_video,
+};
 
 use std::{
     collections::BTreeMap,
@@ -62,7 +66,7 @@ const VENDOR_MODEL: &str = "seedream_5.5";
 const VENDOR_RESOLUTION: &str = "1.5K";
 const CREDIT_CEILING: &str = "4";
 const IMAGE_POLL_MS: u64 = 5_000;
-const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+
 const RATIOS: &[&str] = &["1:1", "3:4", "16:9", "4:3", "9:16", "2:3", "3:2", "21:9"];
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -171,6 +175,7 @@ pub struct CanvasCliConfig {
     oauth_profile: String,
     wall_timeout: Duration,
     termination_grace: Duration,
+    media: MediaInputKind,
     execution_profile_id: Uuid,
     provider_account_id: Uuid,
     credential_sha256: String,
@@ -182,7 +187,20 @@ impl CanvasCliConfig {
         account_home: &ProviderAccountHomeCapability,
         process: CanvasCliProcessConfig,
     ) -> Result<Self, CanvasCliConfigError> {
-        let descriptor = CANVAS_IMAGE_GENERATION_OPERATION;
+        let (descriptor, media, expected_hash) =
+            if profile.operation_id() == CANVAS_VIDEO_GENERATION_OPERATION.id {
+                (
+                    CANVAS_VIDEO_GENERATION_OPERATION,
+                    MediaInputKind::Video,
+                    video::VIDEO_EXECUTABLE_SHA256,
+                )
+            } else {
+                (
+                    CANVAS_IMAGE_GENERATION_OPERATION,
+                    MediaInputKind::Image,
+                    CANVAS_EXECUTABLE_SHA256,
+                )
+            };
         if profile.provider_id() != CANVAS_PROVIDER_ID
             || profile.command_schema() != descriptor.command_schema
             || profile.operation_id() != descriptor.id
@@ -191,7 +209,7 @@ impl CanvasCliConfig {
             || profile.idempotency_mode() != descriptor.idempotency.as_str()
             || profile.adapter_revision() != CANVAS_ADAPTER_REVISION
             || profile.max_in_flight() != 1
-            || hex::encode(process.executable_sha256) != CANVAS_EXECUTABLE_SHA256
+            || hex::encode(process.executable_sha256) != expected_hash
             || process.project_id.is_nil()
             || process.oauth_profile.is_empty()
             || process.oauth_profile.len() > 128
@@ -232,6 +250,7 @@ impl CanvasCliConfig {
             oauth_profile: process.oauth_profile,
             wall_timeout: process.wall_timeout,
             termination_grace: process.termination_grace,
+            media,
             execution_profile_id: profile.execution_profile_id(),
             provider_account_id: profile.provider_account_id(),
             credential_sha256: profile.credential_auth_sha256().to_owned(),
@@ -239,15 +258,22 @@ impl CanvasCliConfig {
     }
 
     fn matches(&self, account_id: Uuid, context: &ProviderExecutionContext) -> bool {
+        let descriptor = match self.media {
+            MediaInputKind::Image if context.model() == CANVAS_IMAGE_MODEL => {
+                CANVAS_IMAGE_GENERATION_OPERATION
+            }
+            MediaInputKind::Video if is_canvas_video(context.model()) => {
+                CANVAS_VIDEO_GENERATION_OPERATION
+            }
+            _ => return false,
+        };
         account_id == self.provider_account_id
             && context.execution_profile_id() == self.execution_profile_id
             && context.credential_auth_sha256() == self.credential_sha256
-            && context.command_schema() == CANVAS_SUBMIT_COMMAND_SCHEMA
+            && context.command_schema() == descriptor.command_schema
             && context.adapter_revision() == CANVAS_ADAPTER_REVISION
-            && context.operation_id() == CANVAS_IMAGE_GENERATION_OPERATION.id
-            && context.operation_descriptor_sha256_v1()
-                == CANVAS_IMAGE_GENERATION_OPERATION.canonical_sha256_v1_hex()
-            && context.model() == CANVAS_IMAGE_MODEL
+            && context.operation_id() == descriptor.id
+            && context.operation_descriptor_sha256_v1() == descriptor.canonical_sha256_v1_hex()
     }
 
     fn environment(&self) -> BTreeMap<String, String> {
@@ -398,7 +424,8 @@ impl GatedCliSubmitCodec for CanvasCliSubmitCodec {
         command: &SingleOutputCommand<Self::Payload>,
         workspace: &WorkingDirectory,
     ) -> Result<GatedCliCommand, ProviderFailure> {
-        if intent.provider_id != CANVAS_PROVIDER_ID
+        if self.config.media != MediaInputKind::Image
+            || intent.provider_id != CANVAS_PROVIDER_ID
             || !self.config.matches(intent.provider_account_id, context)
             || intent.submission_id.is_nil()
             || intent.output_index != 0
@@ -446,56 +473,62 @@ impl GatedCliSubmitCodec for CanvasCliSubmitCodec {
         call: &ProviderSubmitDriverCall<Self::Payload>,
         evidence: Arc<GatedCliReceiptEvidence>,
     ) -> Result<Option<PendingOperation>, ProviderFailure> {
-        let awaiting = || unknown(SUBMIT_RECEIPT_RECOVERY_PENDING);
-        let workspace = WorkingDirectory::new_private(evidence.command().working_directory())
-            .map_err(|_| awaiting())?;
-        let projected = self
-            .command(
-                call.intent(),
-                call.execution_context(),
-                call.command(),
-                &workspace,
-            )
-            .map_err(|_| awaiting())?;
-        if evidence.execution_binding_sha256()
-            != call.execution_context().execution_binding_sha256()
-            || evidence.command() != &projected
-        {
-            return Err(awaiting());
-        }
-        let submission = call.intent().submission_id;
-        let guard = call.guard_credentials().await.map_err(|_| awaiting())?;
-        let completion = self
-            .config
-            .observe(workspace, self.config.status_arguments(submission))
-            .await;
-        drop(guard);
-        let completion = completion.map_err(|_| awaiting())?;
-        let bytes = completion.stdout.bytes();
-        let status =
-            parse_status(bytes, self.config.project_id, submission).ok_or_else(awaiting)?;
-        if !status.accepted() {
-            return Err(awaiting());
-        }
-        let observation = serde_json::to_vec(&serde_json::json!({
-            "gate_request_sha256": evidence.request_sha256(),
-            "query_stdout_sha256": hex::encode(Sha256::digest(bytes)),
-            "project_id": self.config.project_id,
-            "submit_id": submission,
-            "state": status.state,
-        }))
-        .map_err(|_| awaiting())?;
-        evidence
-            .publish(
-                &format!(
-                    "process-receipt-recovery-canvas-{}.json",
-                    Uuid::new_v4().simple()
-                ),
-                &observation,
-            )
-            .map_err(|_| awaiting())?;
-        self.config.pending(submission).map(Some)
+        recover_canvas_receipt(self, &self.config, call, evidence).await
     }
+}
+
+async fn recover_canvas_receipt<C: GatedCliSubmitCodec>(
+    codec: &C,
+    config: &CanvasCliConfig,
+    call: &ProviderSubmitDriverCall<C::Payload>,
+    evidence: Arc<GatedCliReceiptEvidence>,
+) -> Result<Option<PendingOperation>, ProviderFailure> {
+    let awaiting = || unknown(SUBMIT_RECEIPT_RECOVERY_PENDING);
+    let workspace = WorkingDirectory::new_private(evidence.command().working_directory())
+        .map_err(|_| awaiting())?;
+    let projected = codec
+        .command(
+            call.intent(),
+            call.execution_context(),
+            call.command(),
+            &workspace,
+        )
+        .map_err(|_| awaiting())?;
+    if evidence.execution_binding_sha256() != call.execution_context().execution_binding_sha256()
+        || evidence.command() != &projected
+    {
+        return Err(awaiting());
+    }
+    let submission = call.intent().submission_id;
+    let guard = call.guard_credentials().await.map_err(|_| awaiting())?;
+    let completion = config
+        .observe(workspace, config.status_arguments(submission))
+        .await;
+    drop(guard);
+    let completion = completion.map_err(|_| awaiting())?;
+    let bytes = completion.stdout.bytes();
+    let status = parse_status(bytes, config.project_id, submission).ok_or_else(awaiting)?;
+    if !status.accepted() {
+        return Err(awaiting());
+    }
+    let observation = serde_json::to_vec(&serde_json::json!({
+        "gate_request_sha256": evidence.request_sha256(),
+        "query_stdout_sha256": hex::encode(Sha256::digest(bytes)),
+        "project_id": config.project_id,
+        "submit_id": submission,
+        "state": status.state,
+    }))
+    .map_err(|_| awaiting())?;
+    evidence
+        .publish(
+            &format!(
+                "process-receipt-recovery-canvas-{}.json",
+                Uuid::new_v4().simple()
+            ),
+            &observation,
+        )
+        .map_err(|_| awaiting())?;
+    config.pending(submission).map(Some)
 }
 
 impl<D: ProviderSubmitDriver<Payload = CanvasImagePayload>> ProviderSubmitProjector<D>
@@ -775,7 +808,7 @@ fn verify_download(
     let transient = || read_failure("canvas_artifact_unavailable");
     if receipt.resource_id != resource
         || receipt.path != expected_path
-        || !(1..=MAX_IMAGE_BYTES).contains(&receipt.size)
+        || !(1..=MediaInputKind::Image.max_bytes()).contains(&receipt.size)
     {
         return Err(transient());
     }
@@ -793,6 +826,50 @@ fn verify_download(
         return Err(transient());
     }
     Ok((bytes, probe.media_type()))
+}
+
+// Keep MP4s out of memory. The artifact sink probes the staged file on finalize,
+// independently of the duration limits for input references.
+async fn verify_video_download<S: ArtifactSink>(
+    output: FreshOutputDirectory,
+    expected_path: &Path,
+    resource: Uuid,
+    receipt: DownloadReceipt,
+    sink: &mut S,
+) -> Result<PollObservation, ProviderFailure> {
+    let transient = || read_failure("canvas_artifact_unavailable");
+    if receipt.resource_id != resource
+        || receipt.path != expected_path
+        || !(1..=MediaInputKind::Video.max_bytes()).contains(&receipt.size)
+        || receipt.content_type != "video/mp4"
+    {
+        return Err(transient());
+    }
+    let (sealed, _) = output
+        .seal_single_file_to_async_sink(crate::providers::dreamina_cli::ArtifactSinkBridge::new(
+            sink,
+        ))
+        .await
+        .map_err(|_| transient())?;
+    if sealed.relative_filename != Path::new("result")
+        || sealed.byte_size != receipt.size
+        || sealed.sha256_hex != receipt.sha256
+    {
+        return Err(transient());
+    }
+    let manifest = sink
+        .finalize(ArtifactMetadata {
+            media_type: "video/mp4",
+        })
+        .await
+        .map_err(|_| transient())?;
+    if manifest.media_type() != "video/mp4"
+        || manifest.byte_size() != sealed.byte_size
+        || hex::encode(manifest.sha256()) != sealed.sha256_hex
+    {
+        return Err(transient());
+    }
+    Ok(PollObservation::Completed(Completed::new(manifest, None)))
 }
 
 pub struct CanvasCliPollDriver {
@@ -907,8 +984,9 @@ impl CanvasCliPollDriver {
         let transient = || read_failure("canvas_artifact_unavailable");
         let attempt = self.attempts.create_attempt().map_err(|_| transient())?;
         let workspace = attempt.working_directory().map_err(|_| transient())?;
+        let media = self.config.media;
         let output =
-            FreshOutputDirectory::new(&workspace, MAX_IMAGE_BYTES).map_err(|_| transient())?;
+            FreshOutputDirectory::new(&workspace, media.max_bytes()).map_err(|_| transient())?;
         let file = workspace.path().join("result");
         let path = file.to_str().ok_or_else(transient)?;
         let mut arguments = self.config.arguments();
@@ -921,6 +999,9 @@ impl CanvasCliPollDriver {
         ]);
         let completion = self.config.observe(workspace, arguments).await?;
         let receipt: DownloadReceipt = response(completion.stdout.bytes()).ok_or_else(transient)?;
+        if media == MediaInputKind::Video {
+            return verify_video_download(output, &file, resource, receipt, sink).await;
+        }
         let bytes =
             tokio::task::spawn_blocking(move || verify_download(output, &file, resource, receipt))
                 .await
@@ -1207,6 +1288,69 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn canvas_video_download_checks_receipt_before_finalizing_the_stream() {
+        use image_provider_sdk::{ArtifactSinkError, DurableArtifactManifest, DurableArtifactRef};
+        use std::os::unix::fs::PermissionsExt;
+        #[derive(Default)]
+        struct TestSink {
+            bytes: Vec<u8>,
+            committed: bool,
+        }
+        impl ArtifactSink for TestSink {
+            async fn write_chunk(&mut self, data: &[u8]) -> Result<(), ArtifactSinkError> {
+                self.bytes.extend_from_slice(data);
+                Ok(())
+            }
+            async fn finalize(
+                &mut self,
+                metadata: ArtifactMetadata<'_>,
+            ) -> Result<DurableArtifactManifest, ArtifactSinkError> {
+                assert_eq!(metadata.media_type, "video/mp4");
+                self.committed = true;
+                Ok(DurableArtifactManifest::new(
+                    DurableArtifactRef::new("test", "video").unwrap(),
+                    metadata.media_type,
+                    self.bytes.len() as u64,
+                    Sha256::digest(&self.bytes).into(),
+                )
+                .unwrap())
+            }
+        }
+        let video = include_bytes!("../media_inputs/fixtures/blue-audio-60s.mp4");
+        let (_, resource, other) = ids();
+        for (field, replacement) in [
+            ("", Value::Null),
+            ("resourceId", json!(other)),
+            ("path", json!("other")),
+            ("size", json!(video.len() + 1)),
+            ("sha256", json!("0".repeat(64))),
+            ("contentType", json!("image/png")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let workspace = WorkingDirectory::new_private(&base).unwrap();
+            let path = base.join("result");
+            let output =
+                FreshOutputDirectory::new(&workspace, MediaInputKind::Video.max_bytes()).unwrap();
+            std::fs::write(&path, video).unwrap();
+            let mut wire = json!({"resourceId":resource, "path":path, "size":video.len(),
+                "sha256":hex::encode(Sha256::digest(video)), "contentType":"video/mp4"});
+            if !field.is_empty() {
+                wire[field] = replacement;
+            }
+            let receipt: DownloadReceipt = response(&envelope(wire)).unwrap();
+            let mut sink = TestSink::default();
+            let result = verify_video_download(output, &path, resource, receipt, &mut sink).await;
+            assert_eq!(result.is_ok(), field.is_empty(), "{field}");
+            assert_eq!(sink.committed, field.is_empty(), "{field}");
+            if field.is_empty() {
+                assert_eq!(sink.bytes, video.as_slice());
+            }
+        }
+    }
+
     #[test]
     fn artifact_matches_original_resource_path_size_sha_and_decoded_content_type() {
         let mut buffer = std::io::Cursor::new(Vec::new());
@@ -1230,7 +1374,8 @@ mod tests {
                 .unwrap();
             let workspace = WorkingDirectory::new_private(&private_path).unwrap();
             let path = workspace.path().join("result");
-            let output = FreshOutputDirectory::new(&workspace, MAX_IMAGE_BYTES).unwrap();
+            let output =
+                FreshOutputDirectory::new(&workspace, MediaInputKind::Image.max_bytes()).unwrap();
             std::fs::write(&path, &png).unwrap();
             let mut wire = json!({
                 "resourceId": resource,

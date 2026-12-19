@@ -67,6 +67,30 @@ const UPSCALE_DIMENSIONS: &[DimensionContract] = &[
         domain: ValueDomain::Enum(&["1"]),
     },
 ];
+pub(super) const CANVAS_VIDEO_DIMENSIONS: &[DimensionContract] = &[
+    DREAMINA_VIDEO_DIMENSIONS[0],
+    DREAMINA_VIDEO_DIMENSIONS[1],
+    DREAMINA_VIDEO_DIMENSIONS[2],
+    DimensionContract {
+        required: false,
+        ..VIDEO_DIMENSIONS[0]
+    },
+    DimensionContract {
+        required: false,
+        ..VIDEO_DIMENSIONS[4]
+    },
+    VIDEO_DIMENSIONS[5],
+    VIDEO_DIMENSIONS[6],
+    DimensionContract {
+        key: "input_video_duration_ms",
+        required: false,
+        domain: ValueDomain::IntegerClosed {
+            min: 2000,
+            max: 30000,
+        },
+    },
+];
+
 const VIDEO_DIMENSIONS: &[DimensionContract] = &[
     DimensionContract {
         key: "workflow",
@@ -242,7 +266,12 @@ pub(super) fn validate(request: &SurfaceRequest<'_>) -> Result<(), ValidationErr
             .value(key)
             .and_then(|value| value.parse::<u32>().ok())
     };
-    let workflow = request.value("workflow").ok_or_else(fail)?;
+    let canvas = crate::dreamina_canvas::is_canvas_video(request.provider_model_id);
+    let workflow = if canvas {
+        request.value("workflow").unwrap_or("text2video")
+    } else {
+        request.value("workflow").ok_or_else(fail)?
+    };
     match workflow {
         "text2image" | "image2image" => {
             let resolution = request.value("resolution_type").ok_or_else(fail)?;
@@ -284,20 +313,22 @@ pub(super) fn validate(request: &SurfaceRequest<'_>) -> Result<(), ValidationErr
                 Err(fail())
             }
         }
-        "image2video" | "frames2video" | "multimodal2video" => {
+        "text2video" | "image2video" | "frames2video" | "multimodal2video" => {
             let model = request.provider_model_id;
             let duration = count("duration").ok_or_else(fail)?;
             let range = match model {
                 "seedance1.0fast" => 5..=10,
                 "seedance1.5pro" => 5..=12,
-                "seedance2.5" => 4..=30,
+                "seedance2.5" | "seedance2.6" | "seedance2.5flash" | "seedance2.6flash" => 4..=30,
                 _ => 4..=15,
             };
             let resolution_ok = match model {
                 "seedance2.5" => {
                     matches!(request.value("resolution"), Some("480p" | "720p" | "1080p"))
                 }
-                "seedance2.0_vip" => {
+                "seedance2.5flash" => matches!(request.value("resolution"), Some("480p" | "720p")),
+                "seedance2.6flash" => matches!(request.value("resolution"), Some("720p" | "1080p")),
+                "seedance2.0_vip" | "seedance2.6" => {
                     matches!(request.value("resolution"), Some("720p" | "1080p" | "4k"))
                 }
                 _ => request.value("resolution") == Some("720p"),
@@ -305,7 +336,23 @@ pub(super) fn validate(request: &SurfaceRequest<'_>) -> Result<(), ValidationErr
             if !range.contains(&duration) || !resolution_ok {
                 return Err(fail());
             }
-            if workflow != "multimodal2video" {
+            if workflow != "multimodal2video" && request.value("input_video_duration_ms").is_some()
+            {
+                return Err(fail());
+            }
+            if workflow == "text2video" {
+                if !canvas
+                    || [
+                        "input_image_count",
+                        "input_video_count",
+                        "input_audio_count",
+                    ]
+                    .iter()
+                    .any(|key| request.value(key).is_some())
+                {
+                    return Err(fail());
+                }
+            } else if workflow != "multimodal2video" {
                 if count("input_image_count") != Some(if workflow == "image2video" { 1 } else { 2 })
                     || request.value("input_video_count").is_some()
                     || request.value("input_audio_count").is_some()
@@ -318,17 +365,25 @@ pub(super) fn validate(request: &SurfaceRequest<'_>) -> Result<(), ValidationErr
                 let videos = count("input_video_count").ok_or_else(fail)?;
                 let audios = count("input_audio_count").ok_or_else(fail)?;
                 let total = images + videos + audios;
-                let (max_images, max_timed, max_total) = if model == "seedance2.5" {
-                    (30, 10, 50)
-                } else {
-                    (9, 3, 12)
+                let (max_images, max_timed, max_total) = match model {
+                    "seedance2.5" | "seedance2.6" => (30, 10, 50),
+                    "seedance2.5flash" | "seedance2.6flash" => (10, 5, 20),
+                    _ => (9, 3, 12),
                 };
+                if canvas
+                    && match count("input_video_duration_ms") {
+                        None => videos != 0,
+                        Some(ms) => videos == 0 || ms < videos * 2000,
+                    }
+                {
+                    return Err(fail());
+                }
                 if images > max_images
                     || videos > max_timed
                     || audios > max_timed
                     || total == 0
                     || total > max_total
-                    || (model != "seedance2.5" && images + videos == 0)
+                    || (!canvas && model != "seedance2.5" && images + videos == 0)
                     || request.value("ratio").is_none()
                 {
                     return Err(fail());

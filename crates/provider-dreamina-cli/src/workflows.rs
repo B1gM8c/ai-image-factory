@@ -112,9 +112,15 @@ impl ReferenceVideoOptionsV1 {
     ) -> Result<Self, RequestValidationError> {
         let prompt = validate_prompt(prompt.into())?;
         validate_video(model, duration_seconds, resolution)?;
+        model.validate_canvas_prompt(&prompt)?;
         if model == VideoModelVersion::Seedance2_5 && ratio.is_some() {
             return Err(RequestValidationError::ReferenceRatioUnsupported);
         }
+        let ratio = if model.canvas_model().is_some() {
+            Some(ratio.unwrap_or(VideoRatio::R16x9))
+        } else {
+            ratio
+        };
         Ok(Self {
             prompt,
             model,
@@ -373,19 +379,20 @@ impl MultimodalToVideoRequestV1 {
         if prompt.contains('\0') {
             return Err(RequestValidationError::InvalidPrompt);
         }
-        let (max_images, max_timed, max_total, max_duration) =
-            if model == VideoModelVersion::Seedance2_5 {
-                (30, 10, 50, 30_000)
-            } else {
-                (9, 3, 12, 15_000)
-            };
+        model.validate_canvas_prompt(&prompt)?;
+        let (max_images, max_timed, max_total) = model.reference_limits();
+        let max_duration = if model.supports_long_video() {
+            30_000
+        } else {
+            15_000
+        };
         let count = images.len() + videos.len() + audios.len();
         if count == 0
             || count > max_total
             || images.len() > max_images
             || videos.len() > max_timed
             || audios.len() > max_timed
-            || (model != VideoModelVersion::Seedance2_5 && images.is_empty() && videos.is_empty())
+            || (!model.supports_long_video() && images.is_empty() && videos.is_empty())
         {
             return Err(RequestValidationError::InvalidInputCount);
         }
@@ -481,7 +488,7 @@ fn validate_video(
     let (min, max) = match model {
         VideoModelVersion::Seedance1_0Fast => (5, 10),
         VideoModelVersion::Seedance1_5Pro => (5, 12),
-        VideoModelVersion::Seedance2_5 => (4, 30),
+        _ if model.supports_long_video() => (4, 30),
         _ => (4, 15),
     };
     if !(min..=max).contains(&duration) {

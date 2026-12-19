@@ -246,7 +246,11 @@ impl DreaminaVideoAdmissionPlan {
     }
 
     pub fn provider_id(&self) -> &'static str {
-        PROVIDER_ID
+        if crate::dreamina_canvas::is_canvas_video(&self.provider_model_id) {
+            crate::dreamina_canvas::CANVAS_PROVIDER_ID
+        } else {
+            PROVIDER_ID
+        }
     }
 
     pub fn provider_model(&self) -> &str {
@@ -523,12 +527,10 @@ impl DreaminaWorkflowIntent {
                     parse_video_resolution(&parameters.video_resolution)?,
                 )
                 .map_err(DreaminaAdmissionError::InvalidProviderRequest)?;
-                let (max_images, max_timed, max_total) = if model == VideoModelVersion::Seedance2_5
-                {
-                    (30, 10, 50)
-                } else {
-                    (9, 3, 12)
-                };
+                model
+                    .validate_canvas_prompt(&parameters.prompt)
+                    .map_err(DreaminaAdmissionError::InvalidProviderRequest)?;
+                let (max_images, max_timed, max_total) = model.reference_limits();
                 let count =
                     parameters.image.len() + parameters.video.len() + parameters.audio.len();
                 if count == 0
@@ -536,7 +538,7 @@ impl DreaminaWorkflowIntent {
                     || parameters.image.len() > max_images
                     || parameters.video.len() > max_timed
                     || parameters.audio.len() > max_timed
-                    || (model != VideoModelVersion::Seedance2_5
+                    || (!model.supports_long_video()
                         && parameters.image.is_empty()
                         && parameters.video.is_empty())
                 {
@@ -757,7 +759,11 @@ impl DreaminaWorkflowAdmissionPlan {
         &self.source_request_hash
     }
     pub fn provider_id(&self) -> &'static str {
-        PROVIDER_ID
+        if crate::dreamina_canvas::is_canvas_video(&self.provider_model_id) {
+            crate::dreamina_canvas::CANVAS_PROVIDER_ID
+        } else {
+            PROVIDER_ID
+        }
     }
     pub fn provider_model_id(&self) -> &str {
         &self.provider_model_id
@@ -1147,6 +1153,9 @@ fn parse_video_model(value: &str) -> Result<VideoModelVersion, DreaminaAdmission
         "seedance2.0fast_vip" => Ok(VideoModelVersion::Seedance2_0FastVip),
         "seedance2.0mini" => Ok(VideoModelVersion::Seedance2_0Mini),
         "seedance2.5" => Ok(VideoModelVersion::Seedance2_5),
+        "seedance2.5flash" => Ok(VideoModelVersion::Seedance2_5Flash),
+        "seedance2.6" => Ok(VideoModelVersion::Seedance2_6),
+        "seedance2.6flash" => Ok(VideoModelVersion::Seedance2_6Flash),
         _ => Err(DreaminaAdmissionError::InvalidModel),
     }
 }

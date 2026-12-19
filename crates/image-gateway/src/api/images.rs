@@ -132,7 +132,15 @@ fn dreamina_model_surface(model: &PublicModelRoute) -> Option<ModelSurface> {
         return None;
     }
     let canonical = model.provider_model_id.as_deref()?;
-    if canvas
+    if crate::dreamina_canvas::is_canvas_video(canonical) {
+        if !canvas
+            || model.api_profile != DREAMINA_VIDEOS_API_PROFILE
+            || model.operation_id != "videos.generations"
+            || model.media_kind != "video"
+        {
+            return None;
+        }
+    } else if canvas
         && !(model.api_profile == DREAMINA_IMAGES_API_PROFILE
             && model.operation_id == "images.generations"
             && model.media_kind == "image"
@@ -180,7 +188,10 @@ fn dreamina_model_surface(model: &PublicModelRoute) -> Option<ModelSurface> {
             | "seedance2.0_vip"
             | "seedance2.0fast_vip"
             | "seedance2.0mini"
-            | "seedance2.5",
+            | "seedance2.5"
+            | "seedance2.6"
+            | "seedance2.6flash"
+            | "seedance2.5flash",
         )
         | (
             ARK_CONTENT_GENERATION_API_PROFILE,
