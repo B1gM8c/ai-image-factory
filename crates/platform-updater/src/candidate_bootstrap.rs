@@ -15,6 +15,26 @@ struct Snapshot {
     services: Vec<u8>,
 }
 
+fn valid_service_unit(unit: &str) -> bool {
+    let Some(name) = unit
+        .strip_prefix("ai-image-factory-")
+        .and_then(|s| s.strip_suffix(".service"))
+    else {
+        return false;
+    };
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+    };
+    match name.split_once('@') {
+        None => valid(name),
+        // systemd-escape represents hyphens in profile instances as \x2d.
+        // Keep the original unit name for systemctl and the before/after comparison.
+        Some((service, instance)) => valid(service) && valid(&instance.replace(r"\x2d", "-")),
+    }
+}
+
 impl Updater {
     async fn candidate_idle_snapshot(&self) -> Result<Snapshot, UpdaterError> {
         if self.config.apply_enabled || !self.pending_recovery_descriptor_ids()?.is_empty() {
@@ -72,13 +92,7 @@ impl Updater {
             .collect();
         units.sort_unstable();
         if !units.contains(&"ai-image-factory-gateway.service")
-            || units.iter().any(|unit| {
-                !unit.starts_with("ai-image-factory-")
-                    || !unit.ends_with(".service")
-                    || !unit
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"._@:-".contains(&byte))
-            })
+            || units.iter().any(|unit| !valid_service_unit(unit))
         {
             return Err(UpdaterError::Config(
                 "candidate bootstrap service inventory is incomplete".into(),
@@ -384,4 +398,33 @@ async fn require_runtime_apply_disabled(unit: &str) -> Result<(), UpdaterError> 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_service_unit;
+
+    #[test]
+    fn inventory_accepts_escaped_profile_hyphens_only_in_instances() {
+        for unit in [
+            "ai-image-factory-gateway.service",
+            "ai-image-factory-provider-pollerd@managed.dreamina.videos.service",
+            r"ai-image-factory-canvas-keyring@seedream55\x2dprimary.service",
+            r"ai-image-factory-remote-workerd@seedance26\x2dprimary.service",
+        ] {
+            assert!(valid_service_unit(unit), "{unit}");
+        }
+        for unit in [
+            "other-gateway.service",
+            "ai-image-factory-gateway.target",
+            "ai-image-factory-provider-submitd@.service",
+            "ai-image-factory-worker@one@two.service",
+            r"ai-image-factory-worker\x2dname@primary.service",
+            r"ai-image-factory-worker@one\x2ftwo.service",
+            r"ai-image-factory-worker@one\x20two.service",
+            "ai-image-factory-worker@one two.service",
+        ] {
+            assert!(!valid_service_unit(unit), "{unit}");
+        }
+    }
 }
