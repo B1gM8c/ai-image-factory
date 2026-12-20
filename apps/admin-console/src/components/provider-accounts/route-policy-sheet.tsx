@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Layers3, LoaderCircle, Save, Users } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -83,13 +83,23 @@ export function RoutePolicySheet({
   const [bindingPending, setBindingPending] = useState(false);
   const [activeTab, setActiveTab] = useState("scheduling");
   const accountRoute = route?.route_kind === "account";
+  const initializedDraft = useRef<string | null>(null);
 
   useEffect(() => {
     if (open) setActiveTab(accountRoute ? "models" : "scheduling");
   }, [open, accountRoute, route?.route_id, route?.revision]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initializedDraft.current = null;
+      return;
+    }
+    // Runtime snapshots replace the account list while the sheet is open.
+    // Only a new editing session or route revision should reset the draft.
+    const key = route ? `${route.route_id}:${route.revision}` : "new";
+    if (initializedDraft.current === key) return;
+    if (!route && (!accounts.length || !models.length)) return;
+    initializedDraft.current = key;
     setName(route?.display_name ?? "");
     const nextProviderId = route?.provider_id ?? preferredProvider(accounts);
     const nextOperationId =
@@ -152,6 +162,9 @@ export function RoutePolicySheet({
     quotaFreshnessMinutes >= 1 &&
     quotaFreshnessMinutes <= 1_440 &&
     selectedMemberCount > 0 &&
+    Object.keys(memberPolicies).every((id) =>
+      routeAccounts.some((account) => account.provider_account_id === id),
+    ) &&
     routeModelMappingsAreValid(Object.values(modelMappings)) &&
     Object.values(memberPolicies).every(
       (member) =>

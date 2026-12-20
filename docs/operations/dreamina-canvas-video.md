@@ -57,8 +57,9 @@ No reference time surcharge on legacy models.
 
    ```sh
    for daemon in provider-submitd provider-pollerd remote-workerd; do
-     systemctl start "ai-image-factory-$daemon@$EXECUTOR_PROFILE_KEY.service"
-     systemctl is-active "ai-image-factory-$daemon@$EXECUTOR_PROFILE_KEY.service"
+     unit=$(systemd-escape --template="ai-image-factory-$daemon@.service" "$EXECUTOR_PROFILE_KEY") || exit 1
+     systemctl start "$unit"
+     systemctl is-active "$unit"
    done
    ```
 
