@@ -624,12 +624,42 @@ impl ExecutionSettlementStore for PostgresExecutionSettlementStore {
                 JOIN quota_reservations quota
                   ON quota.reservation_id = native_job.reservation_id AND quota.job_id = native_job.job_id
                  AND quota.tenant_id = native_job.tenant_id AND quota.request_id = native_job.request_id
-                WHERE submission.job_id = $1 AND submission.provider_id = 'dreamina-cli'
+                WHERE submission.job_id = $1
                   AND submission.command_schema = 'dreamina-cli.submit.v1'
                   AND submission.state = 'failed' AND submission.result_manifest_id IS NULL
                   AND intent.state = 'rejected' AND intent.failure_event_identity IS NOT NULL
-                  AND (intent.failure_error_code = 'dreamina_material_upload_failed'
-                       OR intent.failure_error_code = ANY($5::TEXT[]))
+                  AND submission.provider_id = native_job.provider_id
+                  AND intent.provider_id = submission.provider_id
+                  AND intent.provider_account_id = submission.provider_account_id
+                  AND (
+                      (submission.provider_id = 'dreamina-cli'
+                       AND (intent.failure_error_code = 'dreamina_material_upload_failed'
+                            OR intent.failure_error_code = ANY($5::TEXT[])))
+                      OR (submission.provider_id = 'dreamina-canvas'
+                          AND submission.operation_id = 'videos.generations'
+                          AND submission.adapter_revision = 'dreamina-canvas.remote-task.v1'
+                          AND submission.operation_binding_version = 2
+                          AND submission.completion_mode = 'remote_task'
+                          AND submission.remote_result_id IS NULL
+                          AND intent.failure_error_code = 'canvas_material_upload_failed'
+                          AND intent.output_index = 0 AND intent.output_total = 1
+                          AND quota.started_units = 0
+                          AND reduction.quota_reservation_id = quota.reservation_id
+                          AND reduction.remote_result_id IS NULL AND reduction.customer_artifact_id IS NULL
+                          AND native_hold.held_micros > 0
+                          AND native_hold.grant_captured_micros = 0 AND native_hold.account_captured_micros = 0
+                          AND native_hold.grant_released_micros = native_hold.grant_held_micros
+                          AND native_hold.account_released_micros = native_hold.account_held_micros
+                          AND EXISTS (SELECT 1 FROM customer_rated_usage rated
+                                      WHERE rated.job_id = submission.job_id AND rated.quote_id = native_hold.quote_id
+                                        AND rated.currency = native_hold.currency AND rated.total_amount_micros = 0
+                                        AND NOT EXISTS (SELECT 1 FROM customer_rated_usage_lines line
+                                                        WHERE line.rated_usage_id = rated.rated_usage_id
+                                                          AND line.amount_micros <> 0))
+                          AND NOT EXISTS (SELECT 1 FROM provider_submissions other
+                                          WHERE other.job_id = submission.job_id
+                                            AND other.submission_id <> submission.submission_id))
+                  )
                   AND intent.remote_operation_id IS NULL AND intent.provider_request_id IS NULL
                   AND intent.receipt_event_identity IS NULL
                   AND decision.source = 'remote_submit_outcome' AND decision.resolved_state = 'failed'
@@ -653,7 +683,10 @@ impl ExecutionSettlementStore for PostgresExecutionSettlementStore {
             WHERE job.job_id = $1 AND job.tenant_id = $2
               AND attribution.project_id = $3
               AND ($4::UUID IS NULL OR attribution.actor_user_id = $4)
-              AND job.provider_id = 'dreamina-cli' AND job.operation = 'video_generation'
+              AND (job.provider_id = 'dreamina-cli'
+                   OR (resolution.native_rejection AND job.provider_id = 'dreamina-canvas'
+                       AND resolution.reason = 'canvas_material_upload_failed'))
+              AND job.operation = 'video_generation'
               AND job.economics_contract_version = 4 AND job.output_count = 1
               AND job.charged_units = 0
               AND job.state = 'failed'
@@ -1148,6 +1181,13 @@ fn video_result_status(row: VideoStatusRow) -> Result<VideoResultStatus, ImageGa
             _ => Err(ImageGatewayError::artifact_integrity()),
         }
     } else if job_state == "failed" || work_state == "failed" {
+        // Keep the provider-specific rejection in the audit trail. Both video
+        // APIs expose the existing material error; only a verified hold release
+        // can supply the separate settlement receipt.
+        let error_code = match error_code.as_deref() {
+            Some("canvas_material_upload_failed") => Some("dreamina_material_upload_failed".into()),
+            _ => error_code,
+        };
         Ok(VideoResultStatus::Failed {
             model,
             duration_ms,
