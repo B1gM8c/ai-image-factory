@@ -13,8 +13,9 @@ use std::{
 };
 
 use image_cli_runtime::{
-    CommandSpec, ExclusiveAttemptWorkspace, FreshOutputDirectory, NoopSpawnObserver,
-    ProcessCompletion, TokioProcessBackend, VerifiedExecutable, WorkingDirectory,
+    CommandSpec, CommandSpecError, ExclusiveAttemptWorkspace, FreshOutputDirectory,
+    NoopSpawnObserver, ProcessCompletion, ProcessError, TokioProcessBackend, VerifiedExecutable,
+    WorkingDirectory,
 };
 use image_provider_contracts::{OfficialParamsContract, OfficialParamsKind, OperationDescriptor};
 use image_provider_dreamina_cli::DREAMINA_IMAGE_GENERATION_OPERATION_V1;
@@ -313,6 +314,14 @@ impl CanvasCliConfig {
     }
 
     pub async fn verify_authenticated(&self) -> Result<(), CanvasCliConfigError> {
+        self.verify_authenticated_with_timeout(self.wall_timeout)
+            .await
+    }
+
+    async fn verify_authenticated_with_timeout(
+        &self,
+        wall_timeout: Duration,
+    ) -> Result<(), CanvasCliConfigError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Account {
@@ -322,7 +331,7 @@ impl CanvasCliConfig {
         let mut arguments = self.arguments();
         arguments.extend(["auth".into(), "account".into()]);
         let result = self
-            .observe(self.workspace.clone(), arguments)
+            .observe_with_timeout(self.workspace.clone(), arguments, wall_timeout)
             .await
             .map_err(|_| CanvasCliConfigError)?;
         let account: Account = response(result.stdout.bytes()).ok_or(CanvasCliConfigError)?;
@@ -375,25 +384,19 @@ impl CanvasCliConfig {
         workspace: WorkingDirectory,
         arguments: Vec<String>,
     ) -> Result<ProcessCompletion, ProviderFailure> {
-        let mut command = CommandSpec::new_receipt(
-            self.executable.clone(),
-            workspace,
-            self.wall_timeout,
-            self.termination_grace,
-        )
-        .map_err(|_| read_failure("canvas_observation_config_invalid"))?
-        .require_directory(self.home.clone())
-        .require_directory(self.state_dir.clone());
-        for (key, value) in self.environment() {
-            command = command
-                .env(key, value)
-                .map_err(|_| read_failure("canvas_observation_config_invalid"))?;
-        }
-        for argument in arguments {
-            command = command
-                .arg(argument)
-                .map_err(|_| read_failure("canvas_observation_config_invalid"))?;
-        }
+        self.observe_with_timeout(workspace, arguments, self.wall_timeout)
+            .await
+    }
+
+    async fn observe_with_timeout(
+        &self,
+        workspace: WorkingDirectory,
+        arguments: Vec<String>,
+        wall_timeout: Duration,
+    ) -> Result<ProcessCompletion, ProviderFailure> {
+        let command = self
+            .receipt_command(workspace, arguments, wall_timeout)
+            .map_err(|_| read_failure("canvas_observation_config_invalid"))?;
         let completion = TokioProcessBackend
             .execute_process(&command, &mut NoopSpawnObserver)
             .await
@@ -405,6 +408,41 @@ impl CanvasCliConfig {
             return Err(read_failure("canvas_observation_receipt_invalid"));
         }
         Ok(completion)
+    }
+
+    async fn execute_cli(
+        &self,
+        workspace: WorkingDirectory,
+        arguments: Vec<String>,
+        wall_timeout: Duration,
+    ) -> Result<ProcessCompletion, ProcessError> {
+        let command = self.receipt_command(workspace, arguments, wall_timeout)?;
+        TokioProcessBackend
+            .execute_process(&command, &mut NoopSpawnObserver)
+            .await
+    }
+
+    fn receipt_command(
+        &self,
+        workspace: WorkingDirectory,
+        arguments: Vec<String>,
+        wall_timeout: Duration,
+    ) -> Result<CommandSpec, CommandSpecError> {
+        let mut command = CommandSpec::new_receipt(
+            self.executable.clone(),
+            workspace,
+            wall_timeout,
+            self.termination_grace,
+        )?
+        .require_directory(self.home.clone())
+        .require_directory(self.state_dir.clone());
+        for (key, value) in self.environment() {
+            command = command.env(key, value)?;
+        }
+        for argument in arguments {
+            command = command.arg(argument)?;
+        }
+        Ok(command)
     }
 }
 
