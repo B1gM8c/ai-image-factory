@@ -145,7 +145,7 @@ impl CanonicalCommandPayload for CanvasVideoPayload {
     }
 }
 
-fn project_video(
+pub(crate) fn project_video(
     source: &serde_json::Value,
     hash: &str,
 ) -> Result<SingleOutputCommand<CanvasVideoPayload>, ProviderSubmitProjectionError> {

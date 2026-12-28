@@ -1,4 +1,5 @@
-//! Restore the reviewed original MP4 after an empty normal-submit receipt.
+//! Restore the reviewed original MP4 after an empty submit receipt or a
+//! quarantined, already accepted Canvas operation.
 //! It never invokes a provider or rewrites historical execution evidence.
 use super::*;
 use crate::{
@@ -44,8 +45,15 @@ pub async fn resolve_dreamina_video_archive(
         return Err(conflict());
     }
     let evidence = evidence::load(evidence_root, request)?;
+    let mode = evidence.review.evidence_mode.as_str();
+    let canvas = mode == evidence::CANVAS;
+    let (provider_id, home_kind) = if canvas {
+        ("dreamina-canvas", "dreamina_canvas_home_v1")
+    } else {
+        ("dreamina-cli", "dreamina_home_v1")
+    };
     let input_sha256=sha256_hex(&serde_json::to_vec(&json!({
-        "evidence_mode":evidence::MODE,"job_id":request.job_id,"submission_id":request.submission_id,
+        "evidence_mode":mode,"job_id":request.job_id,"submission_id":request.submission_id,
         "executor_execution_id":request.executor_execution_id,"operator_reference":request.operator_reference,
         "review_sha256":request.reviewed_recovery_sha256,"storage_identity":blobs.storage_identity(),
         "query_sha256":evidence.query_sha256,"video_sha256":evidence.video_sha256,
@@ -123,11 +131,13 @@ pub async fn resolve_dreamina_video_archive(
         JOIN job_payloads payload ON payload.job_id = job.job_id
         JOIN admission_sessions admission ON admission.session_id = payload.admission_session_id
         WHERE job.job_id = $1 AND submission.submission_id = $2 AND execution.executor_execution_id = $3
-          AND job.provider_id = 'dreamina-cli' AND job.operation = 'video_generation'
+          AND job.provider_id = $8 AND submission.provider_id = job.provider_id AND job.operation = 'video_generation'
           AND job.output_count = 1 AND job.billable_units = $7 AND job.requested_units = $7
           AND job.economics_contract_version = 4 AND job.state = 'uncertain' AND job.charged_units = 0
-          AND job.last_error_code = 'provider_submit_deadline'
-          AND intent.state = 'deadline_quarantined' AND intent.remote_operation_id IS NULL
+          AND ((job.provider_id = 'dreamina-cli' AND job.last_error_code = 'provider_submit_deadline'
+                AND intent.state = 'deadline_quarantined' AND intent.remote_operation_id IS NULL)
+            OR (job.provider_id = 'dreamina-canvas' AND job.last_error_code = 'provider_remote_task_deadline'
+                AND intent.state = 'attached' AND intent.remote_operation_id = $4))
           AND intent.provider_command_sha256 = $5 AND intent.execution_binding_sha256 = $6
           AND work.state = 'uncertain' AND work.lease_owner IS NULL AND work.lease_expires_at_ms IS NULL
           AND attempt.state = 'uncertain' AND output.state = 'uncertain' AND output.output_index = 0 AND output.billable_units = $7
@@ -142,6 +152,7 @@ pub async fn resolve_dreamina_video_archive(
         "#,
     ).bind(request.job_id).bind(request.submission_id).bind(request.executor_execution_id)
         .bind(&evidence.review.remote_operation_id).bind(&evidence.review.provider_command_sha256).bind(&evidence.review.execution_binding_sha256).bind(i32::try_from(evidence.duration_seconds).map_err(|_| conflict())?)
+        .bind(provider_id)
         .fetch_optional(&mut *tx).await.map_err(unavailable)?.ok_or_else(conflict)?;
     let idempotency_rows: Vec<i32> =
         sqlx::query_scalar("SELECT 1 FROM idempotency_requests WHERE job_id = $1 FOR UPDATE")
@@ -153,8 +164,8 @@ pub async fn resolve_dreamina_video_archive(
         return Err(conflict());
     }
 
-    let account_home:Option<String>=sqlx::query_scalar("SELECT environment_ref FROM provider_account_environments WHERE provider_account_id=$1 AND provider_id='dreamina-cli' AND environment_kind='dreamina_home_v1' AND state='active' FOR SHARE")
-        .bind(row.provider_account_id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+    let account_home:Option<String>=sqlx::query_scalar("SELECT environment_ref FROM provider_account_environments WHERE provider_account_id=$1 AND provider_id=$2 AND environment_kind=$3 AND state='active' FOR SHARE")
+        .bind(row.provider_account_id).bind(provider_id).bind(home_kind).fetch_optional(&mut *tx).await.map_err(unavailable)?;
     if account_home
         .is_none_or(|home| sha256_hex(home.as_bytes()) != evidence.review.account_home_sha256)
     {
@@ -201,7 +212,7 @@ pub async fn resolve_dreamina_video_archive(
         .bind(&row.command_hash).bind(&row.execution_binding_sha256).bind(&row.quote_hash).bind(&evidence.query_sha256)
         .bind(&evidence.audit_sha256).bind(&request.reviewed_recovery_sha256).bind(&input_sha256)
         .bind(&evidence.video_url).bind(&evidence.video_url_sha256).bind(&request.operator_reference).bind(now)
-        .bind(evidence::MODE).bind(artifact_id).bind(&evidence.video_sha256).bind(evidence.video.len() as i64)
+        .bind(mode).bind(artifact_id).bind(&evidence.video_sha256).bind(evidence.video.len() as i64)
         .bind(&evidence.review.provider_command_sha256).execute(&mut *tx).await.map_err(storage_conflict)?;
     let artifact = blobs
         .put(
@@ -240,7 +251,10 @@ pub async fn resolve_dreamina_video_archive(
             created_at_seconds: now / 1000,
             output_format: "mp4".into(),
             quality: "auto".into(),
-            size: "720p".into(),
+            size: dimensions["resolution"]
+                .as_str()
+                .ok_or_else(conflict)?
+                .into(),
             background: "opaque".into(),
             stream: false,
             usage: UsageSnapshot {
@@ -253,15 +267,29 @@ pub async fn resolve_dreamina_video_archive(
         artifacts: vec![artifact],
     };
     super::super::results::persist_generation_result(&mut tx, &manifest, now).await?;
-    crate::provider_tasks::release_operator_normal_archive_capacity(
-        &mut tx,
-        request.submission_id,
-        request.executor_execution_id,
-        resolution_id,
-        &evidence.review.remote_operation_id,
-    )
-    .await
-    .map_err(|_| conflict())?;
+    if canvas {
+        crate::executor::release_capacity_allocation(
+            &mut tx,
+            request.executor_execution_id,
+            request.submission_id,
+            "uncertain",
+            "operator_accepted_terminal",
+            None,
+            now,
+        )
+        .await
+        .map_err(|_| conflict())?;
+    } else {
+        crate::provider_tasks::release_operator_normal_archive_capacity(
+            &mut tx,
+            request.submission_id,
+            request.executor_execution_id,
+            resolution_id,
+            &evidence.review.remote_operation_id,
+        )
+        .await
+        .map_err(|_| conflict())?;
+    }
     let transition_request = DreaminaVideoSuccessResolutionRequest {
         job_id: request.job_id,
         submission_id: request.submission_id,
@@ -282,7 +310,7 @@ pub async fn resolve_dreamina_video_archive(
         &CustomerUsageOutput {
             job_id: request.job_id,
             output_id: row.output_id,
-            provider_id: "dreamina-cli",
+            provider_id,
             provider_account_id: Some(row.provider_account_id),
             operation: &row.operation,
             billing_metric: "video_second",
@@ -305,7 +333,7 @@ pub async fn resolve_dreamina_video_archive(
         .map_err(|_| conflict())?;
     let payload = json!({"resolution_id":resolution_id,"submission_id":request.submission_id,"executor_execution_id":request.executor_execution_id,
         "original_receipt_id":row.original_receipt_id,"artifact_id":artifact_id,"archive_sha256":evidence.video_sha256,
-        "evidence_mode":evidence::MODE,"delivered_count":1,"committed_units":evidence.duration_seconds,"currency":rating.currency,
+        "evidence_mode":mode,"delivered_count":1,"committed_units":evidence.duration_seconds,"currency":rating.currency,
         "captured_micros":rating.total_amount_micros,"reviewed_stdout_sha256":evidence.query_sha256});
     for table in ["job_events", "outbox_events"] {
         sqlx::query(AssertSqlSafe(format!("INSERT INTO {table} (event_id,job_id,event_type,semantic_key,payload_json,created_at_ms) VALUES ($1,$2,'job.succeeded','job.operator_dreamina_video_success',$3,$4)")))
@@ -320,7 +348,7 @@ async fn load_archive_result(
     pool: &PgPool,
     settlement: DreaminaVideoSuccessResolution,
 ) -> Result<DreaminaVideoArchiveResolution, ImageGatewayError> {
-    let (artifact_id,archive_sha256,archive_byte_size):(Uuid,String,i64)=sqlx::query_as("SELECT archive_artifact_id,archive_sha256,archive_byte_size FROM dreamina_operator_video_success_resolutions WHERE job_id=$1 AND evidence_mode='normal_submit_archive_v1'")
+    let (artifact_id,archive_sha256,archive_byte_size):(Uuid,String,i64)=sqlx::query_as("SELECT archive_artifact_id,archive_sha256,archive_byte_size FROM dreamina_operator_video_success_resolutions WHERE job_id=$1 AND evidence_mode IN ('normal_submit_archive_v1','canvas_accepted_archive_v1')")
         .bind(settlement.job_id).fetch_one(pool).await.map_err(unavailable)?;
     Ok(DreaminaVideoArchiveResolution {
         settlement,

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "dreamina_video_supplementation/canvas_archive.rs"]
+mod canvas_archive;
 #[path = "dreamina_video_supplementation/capacity_risk_waivers.rs"]
 mod capacity_risk_waivers;
 use gpt_image_2_gateway::{

@@ -22,6 +22,7 @@ use std::{collections::BTreeMap, fs::File, io::Read, os::unix::fs::MetadataExt, 
 use uuid::Uuid;
 
 pub(super) const MODE: &str = "normal_submit_archive_v1";
+pub(super) const CANVAS: &str = "canvas_accepted_archive_v1";
 const MAX_JSON: u64 = 1024 * 1024;
 const MAX_VIDEO: u64 = 256 * 1024 * 1024;
 #[derive(Deserialize)]
@@ -41,10 +42,17 @@ pub(super) struct Review {
     pub execution_binding_sha256: String,
     pub remote_operation_id: String,
     pub operator_reference: String,
+    // Required for a missing submit receipt only. Canvas already has the
+    // exact project, submission and execution binding in an attached intent.
+    #[serde(default)]
     pub original_started_at_ms: i64,
+    #[serde(default)]
     pub original_finished_at_ms: i64,
+    #[serde(default)]
     pub source_trace_id: String,
+    #[serde(default)]
     pub source_start_line_sha256: String,
+    #[serde(default)]
     pub source_candidate_line_sha256: String,
     pub files: BTreeMap<String, String>,
 }
@@ -54,8 +62,8 @@ pub(super) struct Evidence {
     pub duration_seconds: u32,
     pub query_sha256: String,
     pub audit_sha256: String,
-    pub video_url: String,
-    pub video_url_sha256: String,
+    pub video_url: Option<String>,
+    pub video_url_sha256: Option<String>,
     pub video_sha256: String,
     pub video: Vec<u8>,
 }
@@ -81,30 +89,19 @@ pub(super) fn load(
     }
     let review: Review = serde_json::from_slice(&review_bytes).map_err(|_| conflict())?;
     if review.schema_version != 1
-        || review.evidence_mode != MODE
+        || !matches!(review.evidence_mode.as_str(), MODE | CANVAS)
         || review.job_id != request.job_id
         || review.submission_id != request.submission_id
         || review.executor_execution_id != request.executor_execution_id
         || review.operator_reference != request.operator_reference
         || review.tenant_id.is_empty()
         || review.provider_account_id.is_nil()
-        || review.original_started_at_ms <= 0
-        || review.original_finished_at_ms < review.original_started_at_ms
-        || review.source_trace_id.is_empty()
-        || review.source_trace_id.len() > 128
-        || !review
-            .source_trace_id
-            .bytes()
-            .all(|v| v.is_ascii_alphanumeric())
-        || Uuid::parse_str(&review.remote_operation_id).is_err()
         || [
             &review.account_home_sha256,
             &review.quote_hash,
             &review.source_command_sha256,
             &review.provider_command_sha256,
             &review.execution_binding_sha256,
-            &review.source_start_line_sha256,
-            &review.source_candidate_line_sha256,
         ]
         .iter()
         .any(|v| !valid_sha256(v))
@@ -129,7 +126,79 @@ pub(super) fn load(
         return Err(conflict());
     };
     let duration_seconds = u32::from(video_command.duration_seconds());
-    if !matches!(duration_seconds, 10 | 15) || video_command.resolution().as_str() != "720p" {
+    if review.evidence_mode == CANVAS {
+        use crate::providers::dreamina_canvas::{accepted_archive_matches, project_video};
+        let project = review
+            .remote_operation_id
+            .strip_suffix(&format!(":{}", request.submission_id))
+            .and_then(|v| Uuid::parse_str(v).ok())
+            .filter(|v| !v.is_nil())
+            .ok_or_else(conflict)?;
+        let projected = project_video(&value(&command_bytes)?, &review.source_command_sha256)
+            .map_err(|_| conflict())?;
+        let query = bound("operation.json", MAX_JSON, false)?;
+        let download = bound("download.json", MAX_JSON, false)?;
+        let video = bound("result.mp4", MAX_VIDEO, false)?;
+        if review.files.len() != 4
+            || review.remote_operation_id != format!("{}:{}", project, request.submission_id)
+            || hex::encode(projected.canonical_sha256()) != review.provider_command_sha256
+            || !accepted_archive_matches(
+                project,
+                request.submission_id,
+                &query,
+                &download,
+                &root.join("result.mp4"),
+                &video,
+            )
+        {
+            return Err(conflict());
+        }
+        let dimensions = match video_command.resolution().as_str() {
+            "480p" => (854, 480),
+            "720p" => (1280, 720),
+            "1080p" => (1920, 1080),
+            "4k" => (3840, 2160),
+            _ => return Err(conflict()),
+        };
+        let dimensions = match video_command.ratio().as_str() {
+            "16:9" => dimensions,
+            "9:16" => (dimensions.1, dimensions.0),
+            _ => return Err(conflict()),
+        };
+        let metadata = probe_input(&video, MediaInputKind::Video).map_err(|_| conflict())?;
+        if metadata.dimensions() != Some(dimensions)
+            || metadata
+                .duration_ms()
+                .is_none_or(|ms| ms.abs_diff(u64::from(duration_seconds) * 1000) > 1000)
+        {
+            return Err(conflict());
+        }
+        return Ok(Evidence {
+            review,
+            command,
+            duration_seconds,
+            query_sha256: sha256_hex(&query),
+            audit_sha256: sha256_hex(&download),
+            video_url: None,
+            video_url_sha256: None,
+            video_sha256: sha256_hex(&video),
+            video,
+        });
+    }
+    if review.original_started_at_ms <= 0
+        || review.original_finished_at_ms < review.original_started_at_ms
+        || review.source_trace_id.is_empty()
+        || review.source_trace_id.len() > 128
+        || !review
+            .source_trace_id
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric())
+        || Uuid::parse_str(&review.remote_operation_id).is_err()
+        || !valid_sha256(&review.source_start_line_sha256)
+        || !valid_sha256(&review.source_candidate_line_sha256)
+        || !matches!(duration_seconds, 10 | 15)
+        || video_command.resolution().as_str() != "720p"
+    {
         return Err(conflict());
     }
     let identity = SingleOutputCommand::new(
@@ -487,8 +556,8 @@ pub(super) fn load(
         duration_seconds,
         query_sha256: sha256_hex(&query),
         audit_sha256: sha256_hex(&audit_bytes),
-        video_url: remote.video_url().into(),
-        video_url_sha256,
+        video_url: Some(remote.video_url().into()),
+        video_url_sha256: Some(video_url_sha256),
         video_sha256,
         video,
     })

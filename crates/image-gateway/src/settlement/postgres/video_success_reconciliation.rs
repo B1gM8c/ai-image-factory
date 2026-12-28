@@ -51,7 +51,7 @@ pub struct DreaminaVideoSuccessResolution {
     pub remote_operation_id: String,
     pub reviewed_stdout_sha256: String,
     pub quote_hash: String,
-    pub video_url_sha256: String,
+    pub video_url_sha256: Option<String>,
     pub expires_at_ms: Option<i64>,
     pub currency: String,
     pub captured_micros: i64,
