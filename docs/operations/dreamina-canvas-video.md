@@ -73,6 +73,13 @@ No reference time surcharge on legacy models.
    For a no-spend check use node create video --dry-run with no --run,
    and local fixture tests. Never submit a production generation as a probe.
 
+Once Canvas accepts a video, Factory polls that original operation for up to
+24 hours from acceptance. The submit timeout still controls how long Factory
+can obtain the acceptance receipt. Apply migration 0171 with the standard
+[worker drain and shutdown](production-release.md), and verify that no Canvas
+video poll lease is still recorded. The migration extends eligible tasks that
+are still waiting and within 24 hours of acceptance.
+
 ## Rollback
 
 Disable just the three Blog entries, then stop new dispatch to the new route.

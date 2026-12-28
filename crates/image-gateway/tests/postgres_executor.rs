@@ -107,6 +107,9 @@ mod accepted_image_completion_budget;
 #[path = "postgres_executor/accepted_completion_budget.rs"]
 mod accepted_completion_budget;
 
+#[path = "postgres_executor/canvas_video_completion_budget.rs"]
+mod canvas_video_completion_budget;
+
 #[path = "postgres_executor/accepted_tracking.rs"]
 mod accepted_tracking;
 
