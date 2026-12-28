@@ -804,7 +804,28 @@ struct DownloadReceipt {
     path: PathBuf,
     size: u64,
     sha256: String,
-    content_type: String,
+    // Canvas 1.6.0 omits contentType for MP4. An explicit value must still
+    // match, and the artifact sink always probes the actual staged video.
+    #[serde(default, deserialize_with = "present_content_type")]
+    content_type: Option<String>,
+}
+
+fn present_content_type<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+impl DownloadReceipt {
+    fn matches_video(&self, resource: Uuid, expected_path: &Path) -> bool {
+        self.resource_id == resource
+            && self.path == expected_path
+            && (1..=MediaInputKind::Video.max_bytes()).contains(&self.size)
+            && self
+                .content_type
+                .as_deref()
+                .is_none_or(|v| v == "video/mp4")
+    }
 }
 
 fn verify_download(
@@ -830,7 +851,7 @@ fn verify_download(
         return Err(transient());
     }
     let probe = probe_input(&bytes, MediaInputKind::Image).map_err(|_| transient())?;
-    if probe.media_type() != receipt.content_type {
+    if Some(probe.media_type()) != receipt.content_type.as_deref() {
         return Err(transient());
     }
     Ok((bytes, probe.media_type()))
@@ -846,11 +867,7 @@ async fn verify_video_download<S: ArtifactSink>(
     sink: &mut S,
 ) -> Result<PollObservation, ProviderFailure> {
     let transient = || read_failure("canvas_artifact_unavailable");
-    if receipt.resource_id != resource
-        || receipt.path != expected_path
-        || !(1..=MediaInputKind::Video.max_bytes()).contains(&receipt.size)
-        || receipt.content_type != "video/mp4"
-    {
+    if !receipt.matches_video(resource, expected_path) {
         return Err(transient());
     }
     let (sealed, _) = output
@@ -1487,8 +1504,13 @@ mod tests {
         }
         let video = include_bytes!("../media_inputs/fixtures/blue-audio-60s.mp4");
         let (_, resource, other) = ids();
+        let null_type = json!({"resourceId":resource, "path":"result", "size":video.len(),
+            "sha256":hex::encode(Sha256::digest(video)), "contentType":null});
+        assert!(response::<DownloadReceipt>(&envelope(null_type)).is_none());
         for (field, replacement) in [
             ("", Value::Null),
+            ("omitted", Value::Null),
+            ("contentType", json!("")),
             ("resourceId", json!(other)),
             ("path", json!("other")),
             ("size", json!(video.len() + 1)),
@@ -1505,15 +1527,18 @@ mod tests {
             std::fs::write(&path, video).unwrap();
             let mut wire = json!({"resourceId":resource, "path":path, "size":video.len(),
                 "sha256":hex::encode(Sha256::digest(video)), "contentType":"video/mp4"});
-            if !field.is_empty() {
+            if field == "omitted" {
+                wire.as_object_mut().unwrap().remove("contentType");
+            } else if !field.is_empty() {
                 wire[field] = replacement;
             }
             let receipt: DownloadReceipt = response(&envelope(wire)).unwrap();
             let mut sink = TestSink::default();
             let result = verify_video_download(output, &path, resource, receipt, &mut sink).await;
-            assert_eq!(result.is_ok(), field.is_empty(), "{field}");
-            assert_eq!(sink.committed, field.is_empty(), "{field}");
-            if field.is_empty() {
+            let valid = matches!(field, "" | "omitted");
+            assert_eq!(result.is_ok(), valid, "{field}");
+            assert_eq!(sink.committed, valid, "{field}");
+            if valid {
                 assert_eq!(sink.bytes, video.as_slice());
             }
         }
@@ -1534,6 +1559,7 @@ mod tests {
             ("size", json!(png.len() + 1)),
             ("sha256", json!("0".repeat(64))),
             ("contentType", json!("image/jpeg")),
+            ("omitted", Value::Null),
         ] {
             let directory = tempfile::tempdir().unwrap();
             use std::os::unix::fs::PermissionsExt;
@@ -1552,7 +1578,9 @@ mod tests {
                 "sha256": hex::encode(Sha256::digest(&png)),
                 "contentType": "image/png",
             });
-            if !field.is_empty() {
+            if field == "omitted" {
+                wire.as_object_mut().unwrap().remove("contentType");
+            } else if !field.is_empty() {
                 wire[field] = replacement;
             }
             let receipt: DownloadReceipt = response(&envelope(wire)).unwrap();
