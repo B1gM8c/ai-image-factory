@@ -846,6 +846,40 @@ async fn expired_execution_recovers_late_success_evidence_without_relaunching_pr
     combine(result, database.cleanup().await)
 }
 
+#[test]
+fn background_processes_validate_their_pool_before_connecting() -> TestResult {
+    let files = ExecutordFixture::new(Duration::ZERO)?;
+    for binary in [
+        env!("CARGO_BIN_EXE_executord"),
+        env!("CARGO_BIN_EXE_reducerd"),
+        env!("CARGO_BIN_EXE_reconcilerd"),
+    ] {
+        let output = std::process::Command::new(binary)
+            .env_clear()
+            .env("DATABASE_URL", "invalid-url")
+            .env("GATEWAY_ARTIFACT_ROOT", &files.artifact_root)
+            .env("EXECUTOR_RUNNER_ROOT", &files.runner_root)
+            .env(
+                "EXECUTOR_HELPER_EXECUTABLE",
+                env!("CARGO_BIN_EXE_codex-runner"),
+            )
+            .env("EXECUTOR_OWNER", "pool-test")
+            .env("EXECUTOR_PROFILE_KEY", "pool-test")
+            .env("EXECUTOR_CREDENTIAL_REF", "test-vault.openai-codex.1")
+            .env("EXECUTOR_CREDENTIAL_REVISION", "1")
+            .env("GATEWAY_WORKER_DB_MAX_CONNECTIONS", "10")
+            .env("GATEWAY_BACKGROUND_DB_MAX_CONNECTIONS", "2")
+            .output()
+            .map_err(debug_error)?;
+        let error = String::from_utf8_lossy(&output.stderr);
+        require(
+            !output.status.success() && error.contains("GATEWAY_BACKGROUND_DB_MAX_CONNECTIONS"),
+            format!("{binary} did not reject an undersized background pool: {error}"),
+        )?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn executord_sigterm_drains_running_helper_through_database_resolution() -> TestResult {
     let _process_guard = EXECUTORD_PROCESS_TEST_LOCK.lock().await;
@@ -885,6 +919,9 @@ async fn executord_sigterm_drains_running_helper_through_database_resolution() -
         let mut child = files
             .command(&database, "executord-drain-smoke")
             .await?
+            .env("EXECUTOR_MAX_IN_FLIGHT", "4")
+            .env("GATEWAY_WORKER_DB_MAX_CONNECTIONS", "1")
+            .env("GATEWAY_BACKGROUND_DB_MAX_CONNECTIONS", "3")
             .spawn()
             .map_err(debug_error)?;
         tokio::time::timeout(PROCESS_STATE_TIMEOUT, async {
