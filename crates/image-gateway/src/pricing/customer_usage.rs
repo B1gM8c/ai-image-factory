@@ -98,7 +98,7 @@ pub(crate) async fn persist_customer_usage_facts_with_operator_video_resolution(
     else {
         return Err(CustomerUsageFactError::Conflict);
     };
-    if output.provider_id != "dreamina-cli"
+    if !matches!(output.provider_id, "dreamina-cli" | "dreamina-canvas")
         || output.terminal_outcome != "succeeded"
         || output.billing_metric != "video_second"
         || output.billing_unit != "second"
@@ -106,13 +106,14 @@ pub(crate) async fn persist_customer_usage_facts_with_operator_video_resolution(
         return Err(CustomerUsageFactError::Conflict);
     }
     let bound: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM dreamina_operator_video_success_resolutions resolution JOIN provider_receipts receipt ON receipt.receipt_id = resolution.original_receipt_id WHERE resolution.resolution_id = $1 AND resolution.job_id = $2 AND resolution.submission_id = $3 AND resolution.original_receipt_id = $4 AND resolution.output_id = $5 AND receipt.output_id = $5)",
+        "SELECT EXISTS (SELECT 1 FROM dreamina_operator_video_success_resolutions resolution JOIN provider_receipts receipt ON receipt.receipt_id = resolution.original_receipt_id WHERE resolution.resolution_id = $1 AND resolution.job_id = $2 AND resolution.submission_id = $3 AND resolution.original_receipt_id = $4 AND resolution.output_id = $5 AND receipt.output_id = $5 AND receipt.provider_id = $6 AND (resolution.evidence_mode = 'canvas_accepted_archive_v1') = ($6 = 'dreamina-canvas'))",
     )
     .bind(resolution_id)
     .bind(output.job_id)
     .bind(submission_id)
     .bind(receipt_id)
     .bind(output.output_id)
+    .bind(output.provider_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(|_| CustomerUsageFactError::Unavailable)?;

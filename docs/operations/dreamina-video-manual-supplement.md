@@ -209,3 +209,37 @@ This installs an operator tool only. Do not invoke bootstrap, Check/Apply,
 application activation, schema changes or a `current` symlink switch for this
 procedure. A tool that requires any unapplied or changed migration must instead
 use the normal application migration/release workflow before operating.
+
+## Accepted Canvas video recovered after quarantine
+
+Migration 0173 adds a separate `canvas_accepted_archive_v1` mode to
+`factoryctl resolve-dreamina-video-archive`. It handles an already accepted
+Canvas `multimodal2video` with image references only, 16:9 or 9:16, that
+reached `provider_remote_task_deadline`. Do not submit another generation.
+Use the same account and original project to retrieve `operation status`
+and download the single successful resource. An unknown, failed, still
+processing or resubmittable operation is ineligible.
+
+Use a canonical absolute directory with mode 0700 and single-link 0600 files
+owned by the operator process. Preserve these four exact inputs.
+
+- `command.bin` contains the original job payload command JSON.
+- `operation.json` is the successful CLI operation response for that submission.
+- `download.json` is the resource download response pointing to `result.mp4`
+  at the absolute path in this directory.
+- `result.mp4` is the unmodified file. Review the resource, SHA-256, size,
+  measured duration, resolution and orientation before publication.
+
+The separately reviewed `review.json` uses `schema_version` 1, `evidence_mode`
+`canvas_accepted_archive_v1`, `job_id`, `submission_id`, `executor_execution_id`,
+`operator_reference`, `tenant_id`, `provider_account_id`, `account_home_sha256`
+(digest of the active environment reference), `quote_hash`, `source_command_sha256`,
+`provider_command_sha256`, `execution_binding_sha256`, `remote_operation_id`
+(project UUID, colon, submission UUID) and `files` mapping the four names to
+their lowercase SHA-256 digests. Pin the digest of this review separately.
+
+Use the existing command syntax above. A successful transaction publishes
+one local MP4, records the original charge and releases only its allocation.
+The quarantined remote record and receipt remain unchanged. Verify the task
+status, artifact digest and one usage record. An exact replay is idempotent.
+Never put private files, prompts, operator credentials or signed URLs in Git.

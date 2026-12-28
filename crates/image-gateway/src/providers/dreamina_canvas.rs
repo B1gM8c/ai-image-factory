@@ -1,5 +1,6 @@
 //! Pinned official Canvas CLI transport. Image and video profiles are isolated.
 mod video;
+pub(crate) use video::project_video;
 pub use video::{
     CANVAS_VIDEO_GENERATION_OPERATION, CANVAS_VIDEO_MODELS, CanvasVideoSubmitCodec, is_canvas_video,
 };
@@ -826,6 +827,27 @@ impl DownloadReceipt {
                 .as_deref()
                 .is_none_or(|v| v == "video/mp4")
     }
+}
+
+// An operator archive has no live poll lease. Require the same definitive
+// upstream evidence as a terminal capacity observation, plus the exact file.
+pub(crate) fn accepted_archive_matches(
+    project: Uuid,
+    submission: Uuid,
+    operation: &[u8],
+    download: &[u8],
+    path: &Path,
+    bytes: &[u8],
+) -> bool {
+    let Some(status) = parse_status(operation, project, submission) else {
+        return false;
+    };
+    status.confirmed_terminal() == Some(ProviderCapacityTerminalState::Succeeded)
+        && response::<DownloadReceipt>(download).is_some_and(|receipt| {
+            receipt.matches_video(status.resources[0].resource_id, path)
+                && receipt.size == bytes.len() as u64
+                && receipt.sha256 == hex::encode(Sha256::digest(bytes))
+        })
 }
 
 fn verify_download(

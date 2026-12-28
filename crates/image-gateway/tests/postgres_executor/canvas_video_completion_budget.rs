@@ -38,7 +38,7 @@ impl CanonicalCommandPayload for CanvasVideoCommand {
     }
 }
 
-async fn accepted_canvas_video(
+pub(super) async fn accepted_canvas_video(
     pool: &PgPool,
 ) -> TestResult<(AcceptedVideo, ProviderTaskClaimScope)> {
     let account_home = tempfile::tempdir().map_err(debug_error)?;
