@@ -259,9 +259,12 @@ where
         if !call.inputs().is_empty() {
             let remaining = Duration::from_millis(call.remaining_budget_ms())
                 .saturating_sub(prepare_started.elapsed());
+            let registration_call =
+                call.with_remaining_budget_ms(u64::try_from(remaining.as_millis()).unwrap_or(0));
             let registered = tokio::time::timeout(
                 remaining,
-                self.codec.register_inputs(call, &working_directory),
+                self.codec
+                    .register_inputs(&registration_call, &working_directory),
             )
             .await;
             if !matches!(registered, Ok(Ok(()))) {

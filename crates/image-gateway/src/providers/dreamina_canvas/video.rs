@@ -1,5 +1,7 @@
 //! Canvas-only Seedance models share the frozen Dreamina video payload, but never
 //! the legacy executable, OAuth binding or submission path.
+mod materials;
+
 use super::*;
 use crate::{
     executor::ExecutorInputObject, provider_tasks::GatedCliInputFile,
@@ -10,6 +12,11 @@ use image_provider_dreamina_cli::{
     DreaminaSubmitRequestV1, StagedInputKindV1, VideoModelVersion, VideoResolution,
     encode_submit_command, parse_submit_command,
 };
+use materials::{
+    Reference, UPLOAD_LIMIT, cleanup_reserve, command_window, register_material,
+    registration_failure,
+};
+use tokio::time::Instant;
 
 pub(super) const VIDEO_EXECUTABLE_SHA256: &str =
     "f2e73c9737523dabf209c84b3c6ba86ea7774daba49101551865f471d0110a83";
@@ -110,22 +117,6 @@ fn video_arguments(
         format!("--credit-ceiling={credits}"),
     ]);
     Some(args)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Uploaded {
-    resource_id: Uuid,
-    source_project_id: Option<Uuid>,
-    media_type: String,
-}
-
-fn upload_matches(bytes: &[u8], project: Uuid, id: Uuid, kind: &str) -> bool {
-    response::<Uploaded>(bytes).is_some_and(|upload| {
-        upload.resource_id == id
-            && upload.source_project_id.is_none_or(|p| p == project)
-            && upload.media_type.eq_ignore_ascii_case(kind)
-    })
 }
 
 pub struct CanvasVideoPayload {
@@ -281,47 +272,36 @@ impl GatedCliSubmitCodec for CanvasVideoSubmitCodec {
         call: &ProviderSubmitDriverCall<Self::Payload>,
         workspace: &WorkingDirectory,
     ) -> Result<(), ProviderFailure> {
-        let failure = || rejected("canvas_material_upload_failed");
-        let request =
-            parse_submit_command(call.command().canonical_payload()).map_err(|_| failure())?;
-        let project = self.config.project_id;
-        // This runs only on the fresh path, after digest/geometry checks. Recovery
-        // derives exactly the same IDs without uploading or resubmitting anything.
+        let deadline = Instant::now() + Duration::from_millis(call.remaining_budget_ms());
+        let request = parse_submit_command(call.command().canonical_payload())
+            .map_err(|_| registration_failure("invalid_command", None))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let auth_timeout = command_window(&self.config, remaining)
+            .min(remaining.saturating_sub(cleanup_reserve(&self.config) + Duration::from_secs(1)));
+        if auth_timeout.is_zero() {
+            return Err(registration_failure("upload_budget_exhausted", None));
+        }
+        // Run only after staging verified input digests and geometry. Recovery of
+        // a paid-generation receipt never visits this path.
         self.config
-            .verify_authenticated()
+            .verify_authenticated_with_timeout(auth_timeout)
             .await
-            .map_err(|_| failure())?;
+            .map_err(|_| registration_failure("auth_preflight_failed", None))?;
         for (index, input) in request.staged_inputs().iter().enumerate() {
             let kind = match input.kind {
                 StagedInputKindV1::Image => "image",
                 StagedInputKindV1::Video => "video",
                 StagedInputKindV1::Audio => "audio",
             };
-            let id = resource_id(call.intent().submission_id, index);
-            let mut args = self.config.arguments();
-            args.extend([
-                "resource".into(),
-                "upload".into(),
-                format!("--project-id={project}"),
-                format!("--resource-id={id}"),
-                format!("--type={kind}"),
-                format!(
-                    "--file={}",
-                    workspace
-                        .path()
-                        .join(input.filename)
-                        .to_str()
-                        .ok_or_else(failure)?
-                ),
-            ]);
-            let result = self
-                .config
-                .observe(workspace.clone(), args)
+            let path = workspace.path().join(input.filename);
+            let reference = Reference {
+                path: &path,
+                id: resource_id(call.intent().submission_id, index),
+                kind,
+            };
+            register_material(&self.config, workspace, reference, deadline, UPLOAD_LIMIT)
                 .await
-                .map_err(|_| failure())?;
-            if !upload_matches(result.stdout.bytes(), project, id, kind) {
-                return Err(failure());
-            }
+                .map_err(|reason| registration_failure(reason, Some(index)))?;
         }
         Ok(())
     }
@@ -353,7 +333,6 @@ mod tests {
         FramesToVideoRequestV1, MultimodalToVideoRequestV1, ReferenceVideoOptionsV1, StagedImageV1,
         StagedTimedMediaV1, TextToVideoRequestV1, VideoRatio,
     };
-    use serde_json::json;
 
     #[test]
     fn catalogue_matrix_maps_only_real_vendor_ids_and_bounds_credits() {
@@ -437,18 +416,6 @@ mod tests {
         );
         assert_ne!(resource_id(submit, 1), first);
         assert_ne!(resource_id(Uuid::new_v4(), 0), first);
-        let upload = serde_json::to_vec(&json!({"schemaVersion":"2","ok":true,
-            "data":{"resourceId":first,"sourceProjectId":project,"mediaType":"image"}}))
-        .unwrap();
-        assert!(upload_matches(&upload, project, first, "image"));
-        assert!(!upload_matches(&upload, Uuid::new_v4(), first, "image"));
-        assert!(!upload_matches(
-            &upload,
-            project,
-            resource_id(submit, 1),
-            "image"
-        ));
-        assert!(!upload_matches(&upload, project, first, "video"));
     }
 
     #[test]
