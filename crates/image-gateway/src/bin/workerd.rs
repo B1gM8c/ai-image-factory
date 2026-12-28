@@ -19,6 +19,7 @@ use gpt_image_2_gateway::{
     dreamina_canvas::{
         CANVAS_ADAPTER_REVISION, CANVAS_IMAGE_GENERATION_OPERATION, CANVAS_PROVIDER_ID,
         CANVAS_SUBMIT_COMMAND_SCHEMA, CANVAS_VIDEO_GENERATION_OPERATION,
+        CANVAS_VIDEO_MAX_CONCURRENCY,
     },
     identify_executor_profile_binding, init_telemetry,
 };
@@ -404,7 +405,9 @@ fn validate_handoff_profile(profile: &ExecutorExecutionProfile) -> Result<(), ()
             DREAMINA_SUBMIT_COMMAND_SCHEMA,
             CANVAS_ADAPTER_REVISION,
             "videos.generations",
-        ) if profile.max_concurrency == 1 => CANVAS_VIDEO_GENERATION_OPERATION,
+        ) if (1..=CANVAS_VIDEO_MAX_CONCURRENCY).contains(&profile.max_concurrency) => {
+            CANVAS_VIDEO_GENERATION_OPERATION
+        }
         (
             DREAMINA_PROVIDER_ID,
             DREAMINA_SUBMIT_COMMAND_SCHEMA,
@@ -518,14 +521,14 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
 
-    #[test]
-    fn canvas_handoff_requires_exact_operation_and_single_lane() {
-        let operation = CANVAS_IMAGE_GENERATION_OPERATION;
-        let mut profile = ExecutorExecutionProfile {
+    fn canvas_handoff_profile(
+        operation: image_provider_contracts::OperationDescriptor,
+    ) -> ExecutorExecutionProfile {
+        ExecutorExecutionProfile {
             execution_profile_id: uuid::Uuid::new_v4(),
             profile_key: "canvas.fixture".to_owned(),
             provider_id: CANVAS_PROVIDER_ID.to_owned(),
-            command_schema: CANVAS_SUBMIT_COMMAND_SCHEMA.to_owned(),
+            command_schema: operation.command_schema.to_owned(),
             operation_id: operation.id.to_owned(),
             operation_descriptor_revision: operation.descriptor_revision.to_owned(),
             operation_descriptor_sha256_v1: operation.canonical_sha256_v1_hex(),
@@ -540,7 +543,13 @@ mod tests {
             resource_policy_id: uuid::Uuid::new_v4(),
             resource_policy_revision: 1,
             max_concurrency: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn canvas_image_handoff_requires_exact_operation_and_single_lane() {
+        let operation = CANVAS_IMAGE_GENERATION_OPERATION;
+        let mut profile = canvas_handoff_profile(operation);
         assert!(validate_handoff_profile(&profile).is_ok());
         profile.max_concurrency = 2;
         assert!(validate_handoff_profile(&profile).is_err());
@@ -549,6 +558,20 @@ mod tests {
         assert!(validate_handoff_profile(&profile).is_err());
         profile.operation_id = operation.id.to_owned();
         profile.adapter_revision = DREAMINA_ADAPTER_REVISION.to_owned();
+        assert!(validate_handoff_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn canvas_video_handoff_enforces_concurrency_bounds_and_exact_descriptor() {
+        let mut profile = canvas_handoff_profile(CANVAS_VIDEO_GENERATION_OPERATION);
+        for (concurrency, permitted) in [(0, false), (1, true), (20, true), (30, true), (31, false)]
+        {
+            profile.max_concurrency = concurrency;
+            assert_eq!(validate_handoff_profile(&profile).is_ok(), permitted);
+        }
+        profile.max_concurrency = 20;
+        profile.operation_descriptor_sha256_v1 =
+            CANVAS_IMAGE_GENERATION_OPERATION.canonical_sha256_v1_hex();
         assert!(validate_handoff_profile(&profile).is_err());
     }
 

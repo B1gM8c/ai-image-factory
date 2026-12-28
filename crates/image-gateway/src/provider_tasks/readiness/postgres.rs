@@ -289,7 +289,9 @@ impl ProviderRuntimeReadinessStore for PostgresProviderTaskStore {
               AND policy.state = 'enabled'
               AND control.lifecycle_state IN ('active', 'draining')
               AND profile.completion_mode = 'remote_task'
-              AND control.desired_max_concurrency BETWEEN 1 AND $2
+              AND executor_profile_max_concurrency(
+                  profile.execution_profile_id, control.desired_max_concurrency
+              ) BETWEEN 1 AND $2
             FOR SHARE OF profile, pool, account, policy, control
             "#,
         )

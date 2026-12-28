@@ -38,7 +38,9 @@ No reference time surcharge on legacy models.
    and PROVIDER_POLLER_PROFILE_KEY, its own submit/poll directories, journal,
    state directory and private project. Set both EXECUTABLE fields and both
    EXECUTABLE_SHA256 fields to the video values above. Use
-   PROVIDER_POLLER_MAX_ARTIFACT_BYTES=268435456. Keep MAX_IN_FLIGHT=1.
+   PROVIDER_POLLER_MAX_ARTIFACT_BYTES=268435456 and
+   PROVIDER_POLLER_MAX_MATERIALIZATIONS=1. Keep WORKER_MAX_IN_FLIGHT=1
+   for the handoff worker.
    Use the installed release's remote-submit-runner digest.
 3. Use the service account's existing managed Canvas HOME, keyring, OAuth
    profile, credential pool, revision and verified account fingerprint when
@@ -49,7 +51,7 @@ No reference time surcharge on legacy models.
    EXECUTOR_PROVIDER_ACCOUNT_KEY, EXECUTOR_CREDENTIAL_REF,
    EXECUTOR_CREDENTIAL_REVISION, EXECUTOR_CANVAS_CREDENTIAL_HOME,
    EXECUTOR_CANVAS_ACCOUNT_FINGERPRINT_SHA256, EXECUTOR_PROFILE_KEY and
-   EXECUTOR_MAX_CONCURRENCY=1 set, run
+   EXECUTOR_MAX_CONCURRENCY=1 set for the shared account's base policy, run
    `/opt/ai-image-factory/current/bin/factoryctl provision-dreamina-canvas-video-profile`.
    Bind the returned account and credential pool to the new environment only.
 4. Activate the three instances for the new profile and check their logs
@@ -80,7 +82,51 @@ can obtain the acceptance receipt. Apply migration 0171 with the standard
 video poll lease is still recorded. The migration extends eligible tasks that
 are still waiting and within 24 hours of acceptance.
 
+## Enable video concurrency for one profile
+
+After migration 0172 and rollout of the matching binaries, use the operator
+database session with the production schema selected. Read back the exact
+profile, account and policy revision before enabling concurrency.
+
+```sql
+\set ON_ERROR_STOP on
+SELECT execution_profile_id AS video_profile_id, provider_account_id AS account_id,
+       resource_policy_id AS policy_id, resource_policy_revision AS policy_revision
+FROM provider_execution_profiles
+WHERE profile_key = 'seedance26-primary'
+  AND provider_id = 'dreamina-canvas' AND operation_id = 'videos.generations'
+\gset
+
+SELECT configure_canvas_video_concurrency(
+    :'video_profile_id'::uuid, :'account_id'::uuid, :'policy_id'::uuid,
+    :'policy_revision'::bigint, 0, 20, 'approved change reference');
+
+SELECT control_version, desired_max_concurrency, requested_by, operator_reference,
+       executor_profile_allocated_count(
+           execution_profile_id, resource_policy_id, resource_policy_revision) AS video_in_flight
+FROM canvas_video_concurrency
+WHERE execution_profile_id = :'video_profile_id'::uuid;
+```
+
+The first query must return exactly one profile. An existing held video counts
+toward the new limit. Canvas image uses its existing base slot.
+The first change sets 20. Later changes require the read-back control version
+and accept values from 1 to 30. A lower setting blocks new provider allocations
+until existing jobs drain below the limit. Apply changes to the submitter and
+poller lane counts by restarting those two instances for the selected video
+profile through the normal drain procedure. Verify their readiness and retain
+the one-download limit unless a separate load test justifies changing it. Video
+status and temporary read retries are spaced by 5–10 seconds per original submission.
+The provider can still queue accepted operations according to its own scheduling.
+
+Use the SQL readback above for the selected profile's limit and occupancy.
+The account scheduling screen edits the account's base limit.
+
 ## Rollback
+
+To reduce video concurrency, set the selected profile back to 1 using its
+current control version, wait for the excess work to drain and restart its
+submitter and poller. Keep binaries compatible with the installed schema.
 
 Disable just the three Blog entries, then stop new dispatch to the new route.
 Keep polling existing submissions by their original IDs through settlement.

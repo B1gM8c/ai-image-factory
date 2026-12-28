@@ -227,9 +227,7 @@ async fn main() -> Result<(), ImageGatewayError> {
     } else {
         DREAMINA_PROVIDER_ID
     };
-    if profile.provider_id() != provider_id
-        || config.canvas.is_some() && profile.max_in_flight() != 1
-    {
+    if profile.provider_id() != provider_id {
         return Err(ImageGatewayError::config(
             "provider-submitd activation does not match the execution profile",
         ));

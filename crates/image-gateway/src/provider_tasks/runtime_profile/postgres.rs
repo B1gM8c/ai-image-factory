@@ -74,7 +74,9 @@ impl ProviderRuntimeProfileStore for PostgresProviderTaskStore {
                    profile.credential_ref, profile.credential_revision,
                    account.credential_auth_sha256,
                    profile.resource_policy_id, profile.resource_policy_revision,
-                   control.desired_max_concurrency AS max_concurrency
+                   executor_profile_max_concurrency(
+                       profile.execution_profile_id, control.desired_max_concurrency
+                   ) AS max_concurrency
             FROM provider_execution_profiles profile
             JOIN provider_credential_pools pool
               ON pool.credential_pool_id = profile.credential_pool_id

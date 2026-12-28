@@ -113,6 +113,9 @@ mod canvas_video_completion_budget;
 #[path = "postgres_executor/accepted_tracking.rs"]
 mod accepted_tracking;
 
+#[path = "postgres_executor/canvas_video_concurrency.rs"]
+mod canvas_video_concurrency;
+
 const TEST_PROFILE_ID: Uuid = Uuid::from_u128(0x100);
 const CODEX_PROFILE_ID: Uuid = Uuid::from_u128(0x200);
 const CODEX_EDIT_PROFILE_ID: Uuid = Uuid::from_u128(0xe00);
@@ -10309,6 +10312,33 @@ async fn seed_execution_profiles(pool: &PgPool) -> TestResult {
 async fn seed_execution_profiles_with_capacity(pool: &PgPool, capacity: i32) -> TestResult {
     let now = database_now(pool).await?;
     let mut tx = pool.begin().await.map_err(debug_error)?;
+    let legacy_schema: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('executor_profile_max_concurrency(uuid,integer)') IS NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(debug_error)?;
+    if legacy_schema {
+        // Populated upgrade fixtures use the current Rust store against historical
+        // schemas. Preserve their shared policy behavior until 0172 replaces the
+        // two test-only functions. Earlier fixtures already seed the waiver fallback.
+        sqlx::raw_sql(
+            r#"
+            CREATE FUNCTION executor_profile_max_concurrency(target_profile UUID, fallback INTEGER)
+                RETURNS INTEGER LANGUAGE SQL STABLE AS 'SELECT fallback';
+            CREATE FUNCTION executor_profile_allocated_count(
+                target_profile UUID, policy_id UUID, policy_revision BIGINT
+            ) RETURNS INTEGER LANGUAGE SQL STABLE AS $$
+                SELECT allocated_count - executor_waived_held_count(policy_id, policy_revision)
+                FROM executor_resource_policies
+                WHERE resource_policy_id = policy_id AND revision = policy_revision
+            $$;
+            "#,
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(debug_error)?;
+    }
     for (pool_id, pool_key, provider_id) in [
         (TEST_POOL_ID, "provider-test-pool", "provider-test"),
         (CODEX_POOL_ID, "openai-codex-pool", "openai-codex"),

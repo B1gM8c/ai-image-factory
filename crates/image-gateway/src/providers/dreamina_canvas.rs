@@ -24,6 +24,7 @@ use image_provider_sdk::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::provider_tasks::{
@@ -46,6 +47,7 @@ use crate::{
 };
 
 pub const CANVAS_PROVIDER_ID: &str = "dreamina-canvas";
+pub const CANVAS_VIDEO_MAX_CONCURRENCY: i32 = 30;
 pub const CANVAS_IMAGE_MODEL: &str = "dreamina-canvas-image-5.5";
 pub const CANVAS_SUBMIT_COMMAND_SCHEMA: &str = "dreamina-canvas.submit.v1";
 pub const CANVAS_ADAPTER_REVISION: &str = "dreamina-canvas.remote-task.v1";
@@ -187,18 +189,20 @@ impl CanvasCliConfig {
         account_home: &ProviderAccountHomeCapability,
         process: CanvasCliProcessConfig,
     ) -> Result<Self, CanvasCliConfigError> {
-        let (descriptor, media, expected_hash) =
+        let (descriptor, media, expected_hash, max_in_flight) =
             if profile.operation_id() == CANVAS_VIDEO_GENERATION_OPERATION.id {
                 (
                     CANVAS_VIDEO_GENERATION_OPERATION,
                     MediaInputKind::Video,
                     video::VIDEO_EXECUTABLE_SHA256,
+                    CANVAS_VIDEO_MAX_CONCURRENCY as usize,
                 )
             } else {
                 (
                     CANVAS_IMAGE_GENERATION_OPERATION,
                     MediaInputKind::Image,
                     CANVAS_EXECUTABLE_SHA256,
+                    1,
                 )
             };
         if profile.provider_id() != CANVAS_PROVIDER_ID
@@ -208,7 +212,7 @@ impl CanvasCliConfig {
             || profile.operation_descriptor_sha256_v1() != descriptor.canonical_sha256_v1_hex()
             || profile.idempotency_mode() != descriptor.idempotency.as_str()
             || profile.adapter_revision() != CANVAS_ADAPTER_REVISION
-            || profile.max_in_flight() != 1
+            || !(1..=max_in_flight).contains(&profile.max_in_flight())
             || hex::encode(process.executable_sha256) != expected_hash
             || process.project_id.is_nil()
             || process.oauth_profile.is_empty()
@@ -347,7 +351,11 @@ impl CanvasCliConfig {
             format!("{}:{submission}", self.project_id),
         )
         .map_err(|_| unknown("canvas_submit_receipt_invalid"))?;
-        Ok(PendingOperation::new(operation, None, Some(IMAGE_POLL_MS)))
+        Ok(PendingOperation::new(
+            operation,
+            None,
+            Some(canvas_poll_delay_ms(self.media, submission)),
+        ))
     }
 
     fn status_arguments(&self, submission: Uuid) -> Vec<String> {
@@ -875,6 +883,7 @@ async fn verify_video_download<S: ArtifactSink>(
 pub struct CanvasCliPollDriver {
     config: CanvasCliConfig,
     attempts: ExclusiveAttemptWorkspace,
+    video_downloads: Option<Semaphore>,
 }
 
 pub struct CanvasCliCapacityQueryDriver {
@@ -970,10 +979,22 @@ fn capacity_observation(
 }
 
 impl CanvasCliPollDriver {
-    pub fn new(config: CanvasCliConfig) -> Result<Self, CanvasCliConfigError> {
+    pub fn new(
+        config: CanvasCliConfig,
+        max_materializations: usize,
+    ) -> Result<Self, CanvasCliConfigError> {
+        if !(1..=CANVAS_VIDEO_MAX_CONCURRENCY as usize).contains(&max_materializations) {
+            return Err(CanvasCliConfigError);
+        }
         let attempts = ExclusiveAttemptWorkspace::acquire(&config.workspace, ".canvas-poll-")
             .map_err(|_| CanvasCliConfigError)?;
-        Ok(Self { config, attempts })
+        let video_downloads =
+            (config.media == MediaInputKind::Video).then(|| Semaphore::new(max_materializations));
+        Ok(Self {
+            config,
+            attempts,
+            video_downloads,
+        })
     }
 
     async fn fetch_output<S: ArtifactSink>(
@@ -982,6 +1003,11 @@ impl CanvasCliPollDriver {
         sink: &mut S,
     ) -> Result<PollObservation, ProviderFailure> {
         let transient = || read_failure("canvas_artifact_unavailable");
+        // The CLI writes the MP4 before the artifact sink sees its first byte.
+        let _download_permit = match &self.video_downloads {
+            Some(downloads) => Some(downloads.acquire().await.map_err(|_| transient())?),
+            None => None,
+        };
         let attempt = self.attempts.create_attempt().map_err(|_| transient())?;
         let workspace = attempt.working_directory().map_err(|_| transient())?;
         let media = self.config.media;
@@ -1045,32 +1071,57 @@ impl ProviderPollDriver for CanvasCliPollDriver {
         {
             return Err(invalid());
         }
+        let poll_delay_ms = canvas_poll_delay_ms(self.config.media, submit);
+        let backoff = |failure| canvas_poll_backoff(self.config.media, poll_delay_ms, failure);
         let attempt = self
             .attempts
             .create_attempt()
-            .map_err(|_| read_failure("canvas_poll_workspace_unavailable"))?;
+            .map_err(|_| backoff(read_failure("canvas_poll_workspace_unavailable")))?;
         let workspace = attempt
             .working_directory()
-            .map_err(|_| read_failure("canvas_poll_workspace_unavailable"))?;
+            .map_err(|_| backoff(read_failure("canvas_poll_workspace_unavailable")))?;
         let observation = self
             .config
             .observe(workspace, self.config.status_arguments(submit))
-            .await?;
+            .await
+            .map_err(backoff)?;
         let status = parse_status(observation.stdout.bytes(), self.config.project_id, submit)
-            .ok_or_else(|| read_failure("canvas_poll_receipt_invalid"))?;
+            .ok_or_else(|| backoff(read_failure("canvas_poll_receipt_invalid")))?;
         if status.has_matching_result("succeeded") && status.accepted() {
             self.fetch_output(status.resources[0].resource_id, sink)
                 .await
+                .map_err(backoff)
         } else if status.confirmed_terminal() == Some(ProviderCapacityTerminalState::Failed) {
             // An accepted job may have been charged. Do not turn such a result
             // into a pre-submit refusal or a new generation.
             Err(unknown("canvas_accepted_generation_failed"))
         } else {
             Ok(PollObservation::Pending {
-                next_poll_after_ms: Some(IMAGE_POLL_MS),
+                next_poll_after_ms: Some(poll_delay_ms),
             })
         }
     }
+}
+
+fn canvas_poll_delay_ms(media: MediaInputKind, submission: Uuid) -> u64 {
+    if media == MediaInputKind::Video {
+        // Spread requests from the same batch across 5–10 seconds.
+        IMAGE_POLL_MS + (submission.as_u128() % u128::from(IMAGE_POLL_MS + 1)) as u64
+    } else {
+        IMAGE_POLL_MS
+    }
+}
+
+fn canvas_poll_backoff(
+    media: MediaInputKind,
+    poll_delay_ms: u64,
+    failure: ProviderFailure,
+) -> ProviderFailure {
+    if media == MediaInputKind::Video && failure.retry() == RetryDirective::Backoff {
+        let delay = poll_delay_ms.max(failure.retry_after_ms().unwrap_or_default());
+        return failure.with_retry_after_ms(delay);
+    }
+    failure
 }
 
 fn rejected(code: &'static str) -> ProviderFailure {
@@ -1118,6 +1169,35 @@ mod tests {
 
     fn envelope(data: Value) -> Vec<u8> {
         serde_json::to_vec(&json!({"schemaVersion":"2","ok":true,"data":data})).unwrap()
+    }
+
+    #[test]
+    fn canvas_video_poll_spreads_read_retries_without_rewriting_terminal_errors() {
+        let submission = Uuid::from_u128(5000);
+        let delay = canvas_poll_delay_ms(MediaInputKind::Video, submission);
+        assert_eq!(delay, 10_000);
+        assert_eq!(
+            canvas_poll_delay_ms(MediaInputKind::Video, Uuid::from_u128(5001)),
+            5_000
+        );
+        assert_eq!(
+            canvas_poll_delay_ms(MediaInputKind::Image, submission),
+            5_000
+        );
+        let read = read_failure("canvas_poll_receipt_invalid");
+        assert_eq!(
+            canvas_poll_backoff(MediaInputKind::Video, delay, read.clone()).retry_after_ms(),
+            Some(delay)
+        );
+        assert_eq!(
+            canvas_poll_backoff(MediaInputKind::Image, delay, read.clone()),
+            read
+        );
+        let terminal = unknown("canvas_accepted_generation_failed");
+        assert_eq!(
+            canvas_poll_backoff(MediaInputKind::Video, delay, terminal.clone()),
+            terminal
+        );
     }
 
     #[test]
@@ -1288,6 +1368,94 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn canvas_video_download_acquires_capacity_before_launching_the_cli() {
+        use image_provider_sdk::{ArtifactSinkError, DurableArtifactManifest};
+        use std::{
+            fs,
+            os::unix::fs::{DirBuilderExt, PermissionsExt},
+        };
+
+        struct NoArtifactExpected;
+        impl ArtifactSink for NoArtifactExpected {
+            async fn write_chunk(&mut self, _: &[u8]) -> Result<(), ArtifactSinkError> {
+                panic!("invalid fixture receipt must not write an artifact")
+            }
+            async fn finalize(
+                &mut self,
+                _: ArtifactMetadata<'_>,
+            ) -> Result<DurableArtifactManifest, ArtifactSinkError> {
+                panic!("invalid fixture receipt must not finalize an artifact")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let private_dir = |name| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            WorkingDirectory::new_private(path).unwrap()
+        };
+        let executable = root.path().join("canvas");
+        let script = b"#!/bin/sh\nprintf '%s\\n' \"$8\" > \"$HOME/$6\"\n";
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+        let (project_id, first_resource, second_resource) = ids();
+        let config = CanvasCliConfig {
+            executable: VerifiedExecutable::new_with_sha256(
+                executable,
+                Sha256::digest(script).into(),
+            )
+            .unwrap(),
+            workspace: private_dir("workspace"),
+            state_dir: private_dir("state"),
+            home: private_dir("home"),
+            project_id,
+            oauth_profile: "fixture".to_owned(),
+            wall_timeout: Duration::from_secs(5),
+            termination_grace: Duration::from_secs(1),
+            media: MediaInputKind::Video,
+            execution_profile_id: Uuid::new_v4(),
+            provider_account_id: Uuid::new_v4(),
+            credential_sha256: "a".repeat(64),
+        };
+        let marker = |resource: Uuid| config.home.path().join(resource.to_string());
+        let driver = CanvasCliPollDriver::new(config.clone(), 1).unwrap();
+        let capacity = driver.video_downloads.as_ref().unwrap();
+        let permit = capacity.try_acquire().unwrap();
+        let workspace_entries = fs::read_dir(driver.attempts.root()).unwrap().count();
+        let mut sink = NoArtifactExpected;
+        let waiting = driver.fetch_output(first_resource, &mut sink);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("download ran while capacity was occupied"),
+            _ = std::future::ready(()) => {},
+        }
+        assert_eq!(
+            fs::read_dir(driver.attempts.root()).unwrap().count(),
+            workspace_entries
+        );
+        assert!(!marker(first_resource).exists());
+
+        drop(permit);
+        assert_eq!(
+            waiting.await.unwrap_err().code(),
+            "canvas_artifact_unavailable"
+        );
+        assert!(marker(first_resource).exists());
+        assert_eq!(capacity.available_permits(), 1);
+        assert!(
+            driver
+                .fetch_output(second_resource, &mut NoArtifactExpected)
+                .await
+                .is_err()
+        );
+        assert_ne!(
+            fs::read_to_string(marker(first_resource)).unwrap(),
+            fs::read_to_string(marker(second_resource)).unwrap(),
+        );
+    }
+
     #[tokio::test]
     async fn canvas_video_download_checks_receipt_before_finalizing_the_stream() {
         use image_provider_sdk::{ArtifactSinkError, DurableArtifactManifest, DurableArtifactRef};

@@ -483,9 +483,9 @@ pub(super) async fn claim_work(
                   FROM work_items active_work
                   WHERE active_work.execution_profile_id = claim_profile.execution_profile_id
                     AND active_work.state IN ('leased', 'running')
-                ) < LEAST(
-                  claim_policy.max_concurrency,
-                  claim_control.desired_max_concurrency
+                ) < executor_profile_max_concurrency(
+                  claim_profile.execution_profile_id,
+                  LEAST(claim_policy.max_concurrency, claim_control.desired_max_concurrency)
                 )
             )
           )
@@ -611,8 +611,12 @@ pub(super) async fn claim_work(
                     control.lifecycle_state = 'active'
                     OR w.execution_profile_id = profile.execution_profile_id
                   )
-                  AND executor_effective_allocated_count(policy.resource_policy_id, policy.revision)
-                      < LEAST(policy.max_concurrency, control.desired_max_concurrency)
+                  AND executor_profile_allocated_count(
+                    profile.execution_profile_id, policy.resource_policy_id, policy.revision
+                  ) < executor_profile_max_concurrency(
+                    profile.execution_profile_id,
+                    LEAST(policy.max_concurrency, control.desired_max_concurrency)
+                  )
                   AND (
                     route_config.unknown_quota_policy = 'allow'
                     OR COALESCE(quota.has_fresh_quota, FALSE)
@@ -624,8 +628,11 @@ pub(super) async fn claim_work(
                            THEN COALESCE(quota.highest_used_percent, 50)
                          END ASC NULLS LAST,
                          CASE WHEN route_config.selection_strategy = 'quota_aware_least_loaded'
-                           THEN executor_effective_allocated_count(policy.resource_policy_id, policy.revision)::NUMERIC
-                                / control.desired_max_concurrency::NUMERIC
+                           THEN executor_profile_allocated_count(
+                             profile.execution_profile_id, policy.resource_policy_id, policy.revision
+                           )::NUMERIC / executor_profile_max_concurrency(
+                             profile.execution_profile_id, control.desired_max_concurrency
+                           )::NUMERIC
                          END ASC NULLS LAST,
                          -LN(
                            (
