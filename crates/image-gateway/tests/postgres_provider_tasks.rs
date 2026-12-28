@@ -8089,11 +8089,13 @@ async fn submit_deadline_races_converge_without_deadlock() -> TestResult {
             format!("attach race escaped quarantine: {attach_projection:?}"),
         )?;
 
+        // Slow runners can spend more than 100 ms just reserving and starting
+        // the submit. Race the deadline only after obtaining recovery authority.
         let heartbeat_executor =
-            seed_running_submission_with_lease(&database.pool, "deadline-heartbeat-race", 100)
+            seed_running_submission_with_lease(&database.pool, "deadline-heartbeat-race", 2_000)
                 .await?;
         let mut heartbeat_reservation = reservation_request(&heartbeat_executor);
-        heartbeat_reservation.provider_timeout_ms = 1_000;
+        heartbeat_reservation.provider_timeout_ms = 5_000;
         store
             .reserve_submit(&heartbeat_reservation)
             .await
@@ -8102,18 +8104,27 @@ async fn submit_deadline_races_converge_without_deadlock() -> TestResult {
             .start_submit(&heartbeat_reservation)
             .await
             .map_err(debug_error)?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        sleep_until_database_time(
+            &database.pool,
+            heartbeat_executor.executor_lease_expires_at_ms + 20,
+        )
+        .await?;
         let recovery = store
             .claim_submit_recovery(
                 &claim_scope(),
                 "deadline-heartbeat-owner",
                 "claim-deadline-heartbeat",
-                2_000,
+                5_000,
             )
             .await
             .map_err(debug_error)?
             .ok_or_else(|| "pre-deadline recovery was not claimable".to_string())?;
-        tokio::time::sleep(Duration::from_millis(900)).await;
+        let deadline = recovery.context().provider_deadline_at_ms();
+        require(
+            recovery.recovery_lease_expires_at_ms == deadline,
+            "recovery lease must reach the provider deadline",
+        )?;
+        sleep_until_database_time(&database.pool, deadline + 20).await?;
         let heartbeat_scope = claim_scope();
         let (heartbeat_result, deadline_result) =
             tokio::time::timeout(Duration::from_secs(3), async {
