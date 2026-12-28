@@ -228,9 +228,7 @@ async fn main() -> Result<(), ImageGatewayError> {
     } else {
         DREAMINA_PROVIDER_ID
     };
-    if profile.provider_id() != provider_id
-        || config.canvas.is_some() && profile.max_in_flight() != 1
-    {
+    if profile.provider_id() != provider_id {
         return Err(ImageGatewayError::config(
             "provider-pollerd activation does not match the execution profile",
         ));
@@ -312,7 +310,7 @@ async fn main() -> Result<(), ImageGatewayError> {
             let capacity_driver =
                 CanvasCliCapacityQueryDriver::new(cli.clone(), capacity_workspace_root)
                     .map_err(|error| ImageGatewayError::config(error.to_string()))?;
-            let driver = CanvasCliPollDriver::new(cli)
+            let driver = CanvasCliPollDriver::new(cli, config.max_materializations)
                 .map_err(|error| ImageGatewayError::config(error.to_string()))?;
             run_poller(
                 &config,

@@ -1295,7 +1295,9 @@ async fn load_execution_profile_by_key(
                profile.credential_ref, profile.credential_revision,
                account.credential_auth_sha256,
                profile.resource_policy_id, profile.resource_policy_revision,
-               control.desired_max_concurrency AS max_concurrency
+               executor_profile_max_concurrency(
+                   profile.execution_profile_id, control.desired_max_concurrency
+               ) AS max_concurrency
         FROM provider_execution_profiles profile
         JOIN provider_credential_pools pool
           ON pool.credential_pool_id = profile.credential_pool_id
@@ -1336,7 +1338,9 @@ async fn lock_active_execution_profile(
                profile.credential_ref, profile.credential_revision,
                account.credential_auth_sha256,
                profile.resource_policy_id, profile.resource_policy_revision,
-               control.desired_max_concurrency AS max_concurrency
+               executor_profile_max_concurrency(
+                   profile.execution_profile_id, control.desired_max_concurrency
+               ) AS max_concurrency
         FROM provider_execution_profiles profile
         JOIN provider_credential_pools pool
           ON pool.credential_pool_id = profile.credential_pool_id
@@ -1390,7 +1394,9 @@ async fn lock_active_execution_profile_for_claim(
                profile.credential_ref, profile.credential_revision,
                account.credential_auth_sha256,
                profile.resource_policy_id, profile.resource_policy_revision,
-               control.desired_max_concurrency AS max_concurrency
+               executor_profile_max_concurrency(
+                   profile.execution_profile_id, control.desired_max_concurrency
+               ) AS max_concurrency
         FROM provider_execution_profiles profile
         JOIN provider_credential_pools pool
           ON pool.credential_pool_id = profile.credential_pool_id
@@ -1442,7 +1448,9 @@ async fn lock_bound_execution_profile(
                profile.credential_ref, profile.credential_revision,
                account.credential_auth_sha256,
                profile.resource_policy_id, profile.resource_policy_revision,
-               control.desired_max_concurrency AS max_concurrency
+               executor_profile_max_concurrency(
+                   profile.execution_profile_id, control.desired_max_concurrency
+               ) AS max_concurrency
         FROM provider_execution_profiles profile
         JOIN provider_credential_pools pool
           ON pool.credential_pool_id = profile.credential_pool_id
@@ -1884,9 +1892,9 @@ async fn ensure_capacity_allocation(
     if row.executor_state != "prepared" {
         return Err(ExecutorSubmissionError::Conflict);
     }
-    // Acquire the policy lock in a separate statement before counting waived
-    // held rows. A concurrent real release changes both raw and waived counts;
-    // a pre-lock statement snapshot must not undercount effective occupancy.
+    // Take the occupancy snapshot after acquiring the policy lock in a separate
+    // statement. A concurrent acquire or release may have changed the held rows
+    // while this transaction waited for the lock.
     sqlx::query("SELECT 1 FROM executor_resource_policies WHERE resource_policy_id = $1 AND revision = $2 FOR UPDATE")
         .bind(profile.resource_policy_id)
         .bind(profile.resource_policy_revision)
@@ -1902,12 +1910,15 @@ async fn ensure_capacity_allocation(
           AND control.provider_account_id = policy.provider_account_id
           AND control.lifecycle_state IN ('active', 'draining')
           AND policy.state = 'enabled'
-          AND policy.allocated_count - executor_waived_held_count(policy.resource_policy_id, policy.revision)
-              < LEAST(policy.max_concurrency, control.desired_max_concurrency)
+          AND executor_profile_allocated_count($3, policy.resource_policy_id, policy.revision)
+              < executor_profile_max_concurrency(
+                  $3, LEAST(policy.max_concurrency, control.desired_max_concurrency)
+              )
         "#,
     )
     .bind(profile.resource_policy_id)
     .bind(profile.resource_policy_revision)
+    .bind(profile.execution_profile_id)
     .execute(&mut **tx)
     .await
     .map_err(unavailable)?
