@@ -6,8 +6,8 @@ use gpt_image_2_gateway::{
     ReconciliationStore,
     artifacts::{FilesystemArtifactBlobStore, artifact_root_from_env},
     database::{
-        DEFAULT_MAX_CONNECTIONS, connect_pool_with_schema, database_schema_from_env,
-        database_url_from_env, verify_migrations,
+        connect_background_pool_with_schema, database_schema_from_env, database_url_from_env,
+        verify_migrations,
     },
     identity::PostgresIdentityMaintenanceStore,
     init_telemetry, reconcile_artifact_retention, reconcile_execution_profile_routes,
@@ -54,8 +54,7 @@ async fn main() -> Result<(), ImageGatewayError> {
     let telemetry = init_telemetry()?;
     let database_url = database_url_from_env()?;
     let database_schema = database_schema_from_env()?;
-    let pool =
-        connect_pool_with_schema(&database_url, DEFAULT_MAX_CONNECTIONS, &database_schema).await?;
+    let pool = connect_background_pool_with_schema(&database_url, &database_schema).await?;
     verify_migrations(&pool).await?;
     let reconciler = PostgresReconciliationStore::new(pool.clone());
     let artifact_retention = PostgresArtifactRetentionStore::new(pool.clone());

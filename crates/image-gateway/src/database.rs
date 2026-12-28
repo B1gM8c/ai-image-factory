@@ -144,16 +144,30 @@ pub fn database_schema_from_env() -> Result<String, ImageGatewayError> {
 /// Per-process pool budget for workerd, provider-submitd and provider-pollerd.
 /// This does not change account or generation concurrency.
 pub fn worker_database_max_connections_from_env() -> Result<u32, ImageGatewayError> {
-    let value = match env::var("GATEWAY_WORKER_DB_MAX_CONNECTIONS") {
+    database_pool_limit("GATEWAY_WORKER_DB_MAX_CONNECTIONS", 1)
+}
+
+/// executord keeps a dedicated owner session. Leave space for work and a
+/// concurrent heartbeat even when the dispatcher uses a single connection.
+pub async fn connect_background_pool_with_schema(
+    database_url: &str,
+    schema: &str,
+) -> Result<PgPool, ImageGatewayError> {
+    let limit = database_pool_limit("GATEWAY_BACKGROUND_DB_MAX_CONNECTIONS", 3)?;
+    connect_pool_in_schema(database_url, limit, schema).await
+}
+
+fn database_pool_limit(key: &str, minimum: u32) -> Result<u32, ImageGatewayError> {
+    let value = match env::var(key) {
         Ok(value) => Some(value),
         Err(env::VarError::NotPresent) => None,
         Err(env::VarError::NotUnicode(_)) => {
-            return Err(ImageGatewayError::config(
-                "GATEWAY_WORKER_DB_MAX_CONNECTIONS must be valid UTF-8",
-            ));
+            return Err(ImageGatewayError::config(format!(
+                "{key} must be valid UTF-8"
+            )));
         }
     };
-    resolve_worker_database_max_connections(value.as_deref())
+    resolve_database_pool_limit(key, minimum, value.as_deref())
 }
 
 pub async fn verify_migrations(pool: &PgPool) -> Result<(), ImageGatewayError> {
@@ -253,18 +267,20 @@ fn resolve_database_schema(schema: Option<&str>) -> Result<&str, ImageGatewayErr
     }
 }
 
-fn resolve_worker_database_max_connections(value: Option<&str>) -> Result<u32, ImageGatewayError> {
+fn resolve_database_pool_limit(
+    key: &str,
+    minimum: u32,
+    value: Option<&str>,
+) -> Result<u32, ImageGatewayError> {
     let max_connections = value
         .map(str::parse::<u32>)
         .transpose()
-        .map_err(|_| {
-            ImageGatewayError::config("GATEWAY_WORKER_DB_MAX_CONNECTIONS must be an integer")
-        })?
+        .map_err(|_| ImageGatewayError::config(format!("{key} must be an integer")))?
         .unwrap_or(DEFAULT_MAX_CONNECTIONS);
-    if !(1..=64).contains(&max_connections) {
-        return Err(ImageGatewayError::config(
-            "GATEWAY_WORKER_DB_MAX_CONNECTIONS must be between 1 and 64",
-        ));
+    if !(minimum..=64).contains(&max_connections) {
+        return Err(ImageGatewayError::config(format!(
+            "{key} must be between {minimum} and 64"
+        )));
     }
     Ok(max_connections)
 }
@@ -286,24 +302,27 @@ fn verification_error(error: impl Display) -> ImageGatewayError {
 #[cfg(test)]
 mod tests {
     use super::{
-        connect_pool, resolve_admin_read_database_url, resolve_database_schema,
-        resolve_database_url, resolve_worker_database_max_connections,
+        connect_pool, resolve_admin_read_database_url, resolve_database_pool_limit,
+        resolve_database_schema, resolve_database_url,
     };
 
     #[test]
     fn worker_database_pool_budget_preserves_default_and_validates_overrides() {
-        assert_eq!(resolve_worker_database_max_connections(None).unwrap(), 10);
-        for value in [1, 2, 10, 64] {
-            assert_eq!(
-                resolve_worker_database_max_connections(Some(&value.to_string())).unwrap(),
-                value
-            );
-        }
-        for value in ["", " ", "two", "1.5", "-1", "0", "65", "4294967296"] {
-            assert!(
-                resolve_worker_database_max_connections(Some(value)).is_err(),
-                "accepted invalid connection budget {value:?}"
-            );
+        for (key, minimum) in [
+            ("GATEWAY_WORKER_DB_MAX_CONNECTIONS", 1),
+            ("GATEWAY_BACKGROUND_DB_MAX_CONNECTIONS", 3),
+        ] {
+            let resolve = |value: Option<&str>| resolve_database_pool_limit(key, minimum, value);
+            assert_eq!(resolve(None).unwrap(), 10);
+            for value in [minimum, minimum + 1, 10, 64] {
+                assert_eq!(resolve(Some(&value.to_string())).unwrap(), value);
+            }
+            for value in ["", " ", "two", "1.5", "-1", "0", "65", "4294967296"] {
+                assert!(resolve(Some(value)).is_err(), "accepted {key}={value:?}");
+            }
+            for value in 1..minimum {
+                assert!(resolve(Some(&value.to_string())).is_err());
+            }
         }
     }
 
@@ -320,7 +339,8 @@ mod tests {
             eprintln!("skipping worker pool budget test: TEST_DATABASE_URL is not set");
             return;
         };
-        let max_connections = resolve_worker_database_max_connections(Some("2")).unwrap();
+        let max_connections =
+            resolve_database_pool_limit("GATEWAY_WORKER_DB_MAX_CONNECTIONS", 1, Some("2")).unwrap();
         let mut pools = Vec::new();
         let mut connections = Vec::new();
         let mut backend_pids = std::collections::HashSet::new();
