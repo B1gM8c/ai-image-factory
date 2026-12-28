@@ -44,7 +44,7 @@ jobs:
     if: inputs.mode != 'promote'
     name: Validate candidate or release
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     services:
       postgres:
         image: postgres:18
