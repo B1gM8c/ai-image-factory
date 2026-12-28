@@ -2743,6 +2743,11 @@ async fn dreamina_material_staging_similar_error_code_never_projects_a_receipt()
     verify_dreamina_material_rejection_release("provider_submit_input_store_unknown", None).await
 }
 
+#[tokio::test]
+async fn dreamina_cli_cannot_claim_a_canvas_upload_release() -> TestResult {
+    verify_dreamina_material_rejection_release("canvas_material_upload_failed", None).await
+}
+
 async fn verify_dreamina_material_rejection_release(
     error_code: &str,
     expected_basis: Option<&str>,

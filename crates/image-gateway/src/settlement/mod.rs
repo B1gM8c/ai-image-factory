@@ -54,7 +54,10 @@ pub(crate) const DREAMINA_LOCAL_STAGING_FAILURE_CODES: &[&str] = &[
 ];
 
 pub(crate) fn dreamina_video_material_rejection_basis(code: &str) -> Option<&'static str> {
-    if code == "dreamina_material_upload_failed" {
+    if matches!(
+        code,
+        "dreamina_material_upload_failed" | "canvas_material_upload_failed"
+    ) {
         Some("dreamina_material_upload_rejection_v1")
     } else if DREAMINA_LOCAL_STAGING_FAILURE_CODES.contains(&code) {
         Some("dreamina_material_staging_rejection_v1")

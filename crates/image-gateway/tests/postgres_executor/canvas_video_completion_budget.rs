@@ -38,9 +38,9 @@ impl CanonicalCommandPayload for CanvasVideoCommand {
     }
 }
 
-pub(super) async fn accepted_canvas_video(
+async fn started_canvas_video(
     pool: &PgPool,
-) -> TestResult<(AcceptedVideo, ProviderTaskClaimScope)> {
+) -> TestResult<(ExecutorSubmissionLease, ProviderTaskClaimScope)> {
     let account_home = tempfile::tempdir().map_err(debug_error)?;
     fs::set_permissions(account_home.path(), fs::Permissions::from_mode(0o700))
         .map_err(debug_error)?;
@@ -189,6 +189,21 @@ pub(super) async fn accepted_canvas_video(
         .start_submit(&reservation)
         .await
         .map_err(debug_error)?;
+    Ok((
+        lease,
+        ProviderTaskClaimScope {
+            provider_id: CANVAS_PROVIDER_ID.into(),
+            provider_account_id: profile.provider_account_id,
+            execution_profile_id: profile.execution_profile_id,
+        },
+    ))
+}
+
+pub(super) async fn accepted_canvas_video(
+    pool: &PgPool,
+) -> TestResult<(AcceptedVideo, ProviderTaskClaimScope)> {
+    let (lease, scope) = started_canvas_video(pool).await?;
+    let tasks = PostgresProviderTaskStore::new(pool.clone());
     let intent = tasks
         .load_submit_intent(lease.submission_id)
         .await
@@ -232,18 +247,107 @@ pub(super) async fn accepted_canvas_video(
     .map_err(debug_error)?;
     Ok((
         AcceptedVideo {
-            job_id,
+            job_id: lease.job_id,
             submission_id: lease.submission_id,
             remote_operation_id,
             original_deadline_at_ms,
             accepted_at_ms,
         },
-        ProviderTaskClaimScope {
-            provider_id: CANVAS_PROVIDER_ID.into(),
-            provider_account_id: profile.provider_account_id,
-            execution_profile_id: profile.execution_profile_id,
-        },
+        scope,
     ))
+}
+
+#[tokio::test]
+async fn canvas_video_upload_failure_proves_only_a_fully_released_original() -> TestResult {
+    use gpt_image_2_gateway::{
+        ProviderSubmitFailureKind, RemoteTaskSubmitFailure, settlement::VideoResultStatus,
+    };
+    let Some(database) = TestDatabase::new().await? else {
+        return Ok(());
+    };
+    let result = async {
+        let pool = &database.pool;
+        let (lease, _) = started_canvas_video(pool).await?;
+        let tasks = PostgresProviderTaskStore::new(pool.clone());
+        let intent = tasks
+            .load_submit_intent(lease.submission_id)
+            .await
+            .map_err(debug_error)?
+            .ok_or("missing Canvas intent")?;
+        tasks
+            .record_submit_failure(&RemoteTaskSubmitFailure {
+                submission_id: lease.submission_id,
+                executor_execution_id: lease.executor_execution_id,
+                executor_owner: lease.executor_owner,
+                executor_lease_epoch: lease.executor_lease_epoch,
+                kind: ProviderSubmitFailureKind::Rejected,
+                event_identity: "offline-canvas-resource-upload".into(),
+                error_code: "canvas_material_upload_failed".into(),
+                execution_binding_sha256: intent.execution_binding_sha256,
+                recovery_fence: None,
+            })
+            .await
+            .map_err(debug_error)?;
+        let read = PostgresExecutionSettlementStore::new(
+            pool.clone(),
+            Arc::new(InMemoryArtifactBlobStore::default()),
+        );
+        let tenant = &lease.tenant_id;
+        let job = lease.job_id;
+        let receipt = || read.project_video_released_settlement(tenant, "project-test", None, job);
+        require(
+            receipt().await.map_err(debug_error)?.is_none(),
+            "rejection alone must not prove release",
+        )?;
+        let reductions = PostgresExecutorTerminalStore::new(pool.clone());
+        let terminal = reductions
+            .claim_terminal("canvas-upload-reducer", 60_000)
+            .await
+            .map_err(debug_error)?
+            .ok_or("missing Canvas reduction")?;
+        reductions
+            .complete_terminal(&terminal, None)
+            .await
+            .map_err(debug_error)?;
+        let proof = receipt()
+            .await
+            .map_err(debug_error)?
+            .ok_or("missing Canvas release")?;
+        require(
+            proof.basis.as_deref() == Some("dreamina_material_upload_rejection_v1")
+                && proof.job_id == job.to_string()
+                && proof.held_micros == "15"
+                && proof.released_micros == "15"
+                && proof.captured_micros == "0"
+                && proof.state == "released"
+                && receipt().await.map_err(debug_error)? == Some(proof),
+            "wrong or unstable Canvas release",
+        )?;
+        let status = read
+            .project_video_status(tenant, "project-test", None, job)
+            .await
+            .map_err(debug_error)?;
+        require(
+            matches!(status, Some(VideoResultStatus::Failed { error_code: Some(ref code), .. })
+                if code == "dreamina_material_upload_failed"),
+            "material rejection must use the Dreamina API error code",
+        )?;
+        for (project, actor) in [
+            ("other-project", None),
+            ("project-test", Some(Uuid::new_v4())),
+        ] {
+            require(
+                read.project_video_released_settlement(tenant, project, actor, job)
+                    .await
+                    .map_err(debug_error)?
+                    .is_none(),
+                "Canvas release crossed its original scope",
+            )?;
+        }
+        Ok(())
+    }
+    .await;
+    combine(result, database.cleanup().await)
 }
 
 async fn assert_grant(pool: &PgPool, video: &AcceptedVideo, source: &str) -> TestResult {
